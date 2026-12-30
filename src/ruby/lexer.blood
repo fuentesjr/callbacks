@@ -1,0 +1,559 @@
+/// A Ruby tokenizer that is exact about where code stops: comments, strings, regexes, `%`
+/// literals and heredocs never leak their contents into the token stream.
+namespace callbacks.ruby
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Ident,
+    Const,
+    Keyword,
+    /// `@ivar`, `@@cvar`, `$global`.
+    Var,
+    Sym,
+    /// Any string-like literal: quotes, backticks, `%q`, heredocs, `?c`.
+    Str,
+    /// `%w[]`, `%i[]`.
+    Words,
+    Regex,
+    Num,
+    /// `name:` or `"name":`.
+    Label,
+    Op,
+    /// `def` together with the method name.
+    Def,
+}
+
+@derive(Copy)
+pub struct Token {
+    pub kind: Kind
+    /// Byte range of the whole token.
+    pub start: u64
+    pub end: u64
+    /// Byte range of its value: a symbol without `:`, a string without quotes, a method name.
+    pub vstart: u64
+    pub vend: u64
+    pub line: u64
+    /// A newline or `;` comes before this token.
+    pub nl: bool
+    /// Whitespace comes before this token.
+    pub sp: bool
+    /// Literals: contains `#{}`. `Def`: defined on a receiver, as in `def self.x`.
+    pub flag: bool
+}
+
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub line: u64
+    pub why: str
+}
+
+priv struct Heredoc {
+    id: str
+    indented: bool
+    interp: bool
+}
+
+priv struct Lexer {
+    pos: u64
+    line: u64
+    nl: bool
+    sp: bool
+    toks: Vec<Token>
+    heredocs: Vec<Heredoc>
+}
+
+priv fn at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_ident_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || is_upper(c) || c == '_' || c >= 128 }
+
+priv fn is_ident(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == 11 || c == 12 }
+
+priv fn ident_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while is_ident(at(s, i)) { i += 1 }
+    i
+}
+
+priv fn line_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn has_at(s: [u8], i: u64, word: str) -> bool {
+    i + word.len() <= s.len() && std.slice.eq(s[i..i + word.len()], std.bytes.of_str(word))
+}
+
+pub fn is_keyword(w: str) -> bool {
+    match w {
+        "alias" | "and" | "begin" | "break" | "case" | "class" | "def" | "do" | "else" | "elsif" | "end" => true,
+        "ensure" | "false" | "for" | "if" | "in" | "module" | "next" | "nil" | "not" | "or" | "redo" => true,
+        "rescue" | "retry" | "return" | "self" | "super" | "then" | "true" | "undef" | "unless" => true,
+        "until" | "when" | "while" | "yield" | "__FILE__" | "__LINE__" => true,
+        _ => false,
+    }
+}
+
+/// The source text of token `t`.
+pub fn text(src: str, t: Token) -> str { src[t.start..t.end].clone() }
+
+/// The value of token `t`: a symbol's name, a string's contents, a label's key.
+pub fn value(src: str, t: Token) -> str { src[t.vstart..t.vend].clone() }
+
+/// Whether `t` ends an expression, so that a following `/`, `%`, `?` or `<<` is an operator.
+priv fn ends_value(s: [u8], t: Token) -> bool {
+    match t.kind {
+        .Ident | .Const | .Var | .Sym | .Str | .Words | .Regex | .Num => true,
+        .Label | .Def => false,
+        .Op => at(s, t.start) == ')' || at(s, t.start) == ']' || at(s, t.start) == '}',
+        .Keyword => has_at(s, t.start, "end") || has_at(s, t.start, "self") || has_at(s, t.start, "true")
+            || has_at(s, t.start, "false") || has_at(s, t.start, "nil") || has_at(s, t.start, "__"),
+    }
+}
+
+priv fn after_value(l: Lexer, s: [u8]) -> bool {
+    if l.nl || l.toks.is_empty() { return false }
+    ends_value(s, l.toks[l.toks.len() - 1])
+}
+
+/// Whether an ambiguous character at the cursor opens a literal. `foo /x/` passes a regex;
+/// `foo / x` divides.
+priv fn opens_literal(l: Lexer, s: [u8]) -> bool {
+    if !after_value(l, s) { return true }
+    let next = at(s, l.pos + 1)
+    l.toks[l.toks.len() - 1].kind == Kind.Ident && l.sp && !is_space(next) && next != '\n' && next != '='
+}
+
+/// Whether the previous token is the operator `op`.
+priv fn after_op(l: Lexer, s: [u8], op: str) -> bool {
+    if l.toks.is_empty() { return false }
+    let t = l.toks[l.toks.len() - 1]
+    t.kind == Kind.Op && t.end - t.start == op.len() && has_at(s, t.start, op)
+}
+
+/// Consumes `#{ ... }` with the cursor just past `#{`, discarding the tokens inside.
+priv fn interpolation(mut l: Lexer, s: [u8]) fails { SyntaxError } {
+    let keep = l.toks.len()
+    let nl = l.nl
+    let sp = l.sp
+    l.nl = true
+    run(mut l, s, true)?
+    l.toks.truncate(keep)
+    l.nl = nl
+    l.sp = sp
+}
+
+/// Consumes a literal with the cursor just past its opening delimiter. Returns whether it
+/// interpolates.
+priv fn delimited(mut l: Lexer, s: [u8], open: u8, close: u8, interp: bool) -> bool fails { SyntaxError } {
+    let opened_at = l.line
+    let depth: u64 = 0
+    let dynamic = false
+    while true {
+        if l.pos >= s.len() { fail SyntaxError { line: opened_at, why: "unterminated literal" } }
+        let c = s[l.pos]
+        if c == '\\' {
+            if at(s, l.pos + 1) == '\n' { l.line += 1 }
+            l.pos += 2
+        } else if c == close && depth == 0 {
+            l.pos += 1
+            return dynamic
+        } else if interp && c == '#' && at(s, l.pos + 1) == '{' {
+            l.pos += 2
+            interpolation(mut l, s)?
+            dynamic = true
+        } else {
+            // `"#@name"` interpolates without braces.
+            let sigil = at(s, l.pos + 1)
+            if interp && c == '#' && (sigil == '@' || sigil == '$') { dynamic = true }
+            if c == '\n' { l.line += 1 }
+            if open != close && c == open { depth += 1 }
+            if c == close { depth -= 1 }
+            l.pos += 1
+        }
+    }
+    dynamic
+}
+
+priv fn heredoc_body(mut l: Lexer, s: [u8], h: Heredoc) fails { SyntaxError } {
+    let opened_at = l.line
+    while true {
+        if l.pos >= s.len() { fail SyntaxError { line: opened_at, why: "unterminated heredoc ${h.id}" } }
+        let end = line_end(s, l.pos)
+        let from = l.pos
+        if h.indented {
+            while is_space(at(s, from)) { from += 1 }
+        }
+        let to = end
+        if to > from && s[to - 1] == '\r' { to -= 1 }
+        if to - from == h.id.len() && has_at(s, from, h.id) {
+            l.pos = end
+            if end < s.len() {
+                l.pos += 1
+                l.line += 1
+            }
+            return
+        }
+        while l.pos < s.len() && s[l.pos] != '\n' {
+            if s[l.pos] == '\\' && h.interp && at(s, l.pos + 1) != '\n' {
+                l.pos += 2
+            } else if s[l.pos] == '#' && h.interp && at(s, l.pos + 1) == '{' {
+                l.pos += 2
+                interpolation(mut l, s)?
+            } else {
+                l.pos += 1
+            }
+        }
+        if l.pos < s.len() {
+            l.pos += 1
+            l.line += 1
+        }
+    }
+}
+
+/// Consumes a newline, any heredoc bodies it starts, and `=begin` blocks after it.
+priv fn newline(mut l: Lexer, s: [u8]) fails { SyntaxError } {
+    l.pos += 1
+    l.line += 1
+    let pending = std.mem.take(mut l.heredocs)
+    for h in pending { heredoc_body(mut l, s, h)? }
+    l.nl = true
+    l.sp = true
+    skip_block_comment(mut l, s)?
+}
+
+priv fn skip_block_comment(mut l: Lexer, s: [u8]) fails { SyntaxError } {
+    while has_at(s, l.pos, "=begin") && !is_ident(at(s, l.pos + 6)) {
+        let opened_at = l.line
+        while !has_at(s, l.pos, "=end") {
+            l.pos = line_end(s, l.pos) + 1
+            l.line += 1
+            if l.pos >= s.len() { fail SyntaxError { line: opened_at, why: "unterminated =begin comment" } }
+        }
+        l.pos = std.num.min(line_end(s, l.pos) + 1, s.len())
+        l.line += 1
+    }
+    if has_at(s, l.pos, "__END__") {
+        let c = at(s, l.pos + 7)
+        if c == 0 || c == '\n' || c == '\r' { l.pos = s.len() }
+    }
+}
+
+priv fn closing(open: u8) -> u8 {
+    if open == '(' { return ')' }
+    if open == '[' { return ']' }
+    if open == '{' { return '}' }
+    if open == '<' { return '>' }
+    open
+}
+
+/// The heredoc opened by `<<` at the cursor and the position after its tag.
+priv fn heredoc_tag(l: Lexer, s: [u8]) -> Option<(Heredoc, u64)> {
+    let i = l.pos + 2
+    let indented = at(s, i) == '~' || at(s, i) == '-'
+    if indented { i += 1 }
+    let c = at(s, i)
+    let quoted = c == '"' || c == '\'' || c == '`'
+    if !quoted && !is_ident_start(c) { return .None }
+    if !indented {
+        // `class <<self` opens a singleton class, and `list <<item` appends.
+        if !l.nl && !l.toks.is_empty() {
+            let prev = l.toks[l.toks.len() - 1]
+            if prev.kind == Kind.Keyword && has_at(s, prev.start, "class") { return .None }
+        }
+        let tag_like = quoted || is_upper(c) || c == '_'
+        if after_value(l, s) && !(tag_like && opens_literal(l, s)) { return .None }
+    }
+    let from = if quoted { i + 1 } else { i }
+    let to = from
+    if quoted {
+        while at(s, to) != c {
+            if to >= s.len() || s[to] == '\n' { return .None }
+            to += 1
+        }
+    } else {
+        to = ident_end(s, from)
+    }
+    let id = std.text.from_utf8_lossy(s[from..to])
+    .Some((Heredoc { id, indented, interp: c != '\'' }, if quoted { to + 1 } else { to }))
+}
+
+/// Reads a method name after `def`, returning its range and whether it has a receiver.
+priv fn def_name(mut l: Lexer, s: [u8]) -> (u64, u64, bool) {
+    let i = l.pos
+    let receiver = false
+    while is_space(at(s, i)) { i += 1 }
+    let from = i
+    while true {
+        from = i
+        if is_ident_start(at(s, i)) {
+            i = ident_end(s, i)
+            if at(s, i) == '.' || has_at(s, i, "::") {
+                receiver = true
+                i += if at(s, i) == '.' { 1 } else { 2 }
+            } else {
+                let c = at(s, i)
+                if c == '?' || c == '!' || c == '=' { i += 1 }
+                break
+            }
+        } else {
+            while std.bytes.of_str("+-*/%<>=!~^&|[]`@").contains(at(s, i)) { i += 1 }
+            break
+        }
+    }
+    l.pos = i
+    (from, i, receiver)
+}
+
+priv const OPERATORS: [str; 32] = [
+    "**=", "<=>", "===", "...", "<<=", ">>=", "&&=", "||=", "&.", "->", "=>", "==", "=~", "!=", "!~", "<=", ">=",
+    "&&", "||", "**", "..", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<", ">>", "::",
+]
+
+priv fn operator_len(s: [u8], i: u64) -> u64 {
+    for k in 0..OPERATORS.len() {
+        if has_at(s, i, OPERATORS[k]) { return OPERATORS[k].len() }
+    }
+    1
+}
+
+/// The length of the operator method named by a symbol such as `:[]=`, or 0.
+priv fn symbol_operator_len(s: [u8], i: u64) -> u64 {
+    if has_at(s, i, "[]=") || has_at(s, i, "<=>") || has_at(s, i, "===") { return 3 }
+    for op in ["[]", "==", "=~", "!=", "!~", "**", "+@", "-@", "<<", ">>", "<=", ">="] {
+        if has_at(s, i, op) { return 2 }
+    }
+    if std.bytes.of_str("+-*/%<>!&|^~`").contains(at(s, i)) { 1 } else { 0 }
+}
+
+priv fn emit(mut l: Lexer, t: Token, kind: Kind, vstart: u64, vend: u64, flag: bool) {
+    l.toks.push(Token { kind, end: l.pos, vstart, vend, flag, ..t })
+    l.nl = false
+    l.sp = false
+}
+
+priv fn string(mut l: Lexer, s: [u8], t: Token, quote: u8) fails { SyntaxError } {
+    let from = l.pos + 1
+    l.pos = from
+    let dynamic = delimited(mut l, s, quote, quote, quote != '\'')?
+    let to = l.pos - 1
+    if quote != '`' && at(s, l.pos) == ':' && at(s, l.pos + 1) != ':' && !after_op(l, s, "?") {
+        l.pos += 1
+        emit(mut l, t, .Label, from, to, dynamic)
+    } else {
+        emit(mut l, t, .Str, from, to, dynamic)
+    }
+}
+
+/// Reads a `%` literal at the cursor, or returns false when `%` is the operator.
+priv fn percent(mut l: Lexer, s: [u8], t: Token) -> bool fails { SyntaxError } {
+    if !opens_literal(l, s) { return false }
+    let form = at(s, l.pos + 1)
+    let lettered = std.bytes.of_str("wWiIqQrsx").contains(form)
+    let open = if lettered { at(s, l.pos + 2) } else { form }
+    if is_ident(open) || is_space(open) || open == '\n' || open == 0 || open == '=' { return false }
+    l.pos += if lettered { 3 } else { 2 }
+    let from = l.pos
+    let interp = form != 'w' && form != 'i' && form != 'q' && form != 's'
+    let dynamic = delimited(mut l, s, open, closing(open), interp)?
+    let to = l.pos - 1
+    if form == 'r' { l.pos = ident_end(s, l.pos) }
+    let kind = if form == 'w' || form == 'W' || form == 'i' || form == 'I' {
+        Kind.Words
+    } else if form == 'r' {
+        Kind.Regex
+    } else if form == 's' {
+        Kind.Sym
+    } else {
+        Kind.Str
+    }
+    emit(mut l, t, kind, from, to, dynamic)
+    true
+}
+
+/// Reads a symbol at the cursor, or returns false when `:` is the ternary operator.
+priv fn symbol(mut l: Lexer, s: [u8], t: Token) -> bool fails { SyntaxError } {
+    let c = at(s, l.pos + 1)
+    let from = l.pos + 1
+    if c == '"' || c == '\'' {
+        l.pos += 2
+        let dynamic = delimited(mut l, s, c, c, c == '"')?
+        let to = l.pos - 1
+        emit(mut l, t, .Sym, from + 1, to, dynamic)
+        return true
+    }
+    let to = from
+    if is_ident_start(c) || c == '@' || c == '$' {
+        while at(s, to) == '@' || at(s, to) == '$' { to += 1 }
+        to = ident_end(s, to)
+        let e = at(s, to)
+        let n = at(s, to + 1)
+        if (e == '?' || e == '!') && n != '=' { to += 1 }
+        if e == '=' && n != '=' && n != '>' && n != '~' { to += 1 }
+    } else {
+        to += symbol_operator_len(s, from)
+    }
+    if to == from { return false }
+    l.pos = to
+    emit(mut l, t, .Sym, from, to, false)
+    true
+}
+
+priv fn word(mut l: Lexer, s: [u8], t: Token) {
+    let from = l.pos
+    let member = after_op(l, s, ".") || after_op(l, s, "&.") || (after_op(l, s, "::") && !is_upper(s[from]))
+    let to = ident_end(s, from)
+    let e = at(s, to)
+    let n = at(s, to + 1)
+    if (e == '?' || e == '!') && (n != '=' || at(s, to + 2) == '=' || at(s, to + 2) == '~') { to += 1 }
+    l.pos = to
+    if at(s, to) == ':' && at(s, to + 1) != ':' && !member && !after_op(l, s, "?") {
+        l.pos += 1
+        emit(mut l, t, .Label, from, to, false)
+        return
+    }
+    if !member && to - from == 3 && has_at(s, from, "def") {
+        let (name_start, name_end, receiver) = def_name(mut l, s)
+        emit(mut l, t, .Def, name_start, name_end, receiver)
+        return
+    }
+    let name = std.text.from_utf8_lossy(s[from..to])
+    let kind = if !member && is_keyword(name) {
+        Kind.Keyword
+    } else if is_upper(s[from]) {
+        Kind.Const
+    } else {
+        Kind.Ident
+    }
+    emit(mut l, t, kind, from, to, false)
+}
+
+priv fn number(mut l: Lexer, s: [u8], t: Token) {
+    let from = l.pos
+    let i = ident_end(s, from)
+    if at(s, i) == '.' && is_digit(at(s, i + 1)) { i = ident_end(s, i + 1) }
+    let last = at(s, i - 1)
+    let hex = at(s, from + 1) == 'x' || at(s, from + 1) == 'X'
+    if !hex && (last == 'e' || last == 'E') && (at(s, i) == '-' || at(s, i) == '+') { i = ident_end(s, i + 1) }
+    l.pos = i
+    emit(mut l, t, .Num, from, i, false)
+}
+
+priv fn variable(mut l: Lexer, s: [u8], t: Token) {
+    let from = l.pos
+    let i = from + 1
+    if s[from] == '$' && !is_ident(at(s, i)) {
+        i += if at(s, i) == '-' { 2 } else { 1 }
+    } else {
+        if at(s, i) == '@' { i += 1 }
+        i = ident_end(s, i)
+    }
+    let to = std.num.min(i, s.len())
+    l.pos = to
+    emit(mut l, t, .Var, from, to, false)
+}
+
+priv fn token(mut l: Lexer, s: [u8]) fails { SyntaxError } {
+    let c = s[l.pos]
+    let from = l.pos
+    let t = Token {
+        kind: .Op, start: from, end: from, vstart: from, vend: from, line: l.line, nl: l.nl, sp: l.sp, flag: false,
+    }
+    if is_ident_start(c) {
+        word(mut l, s, t)
+        return
+    }
+    if is_digit(c) {
+        number(mut l, s, t)
+        return
+    }
+    if c == '@' || c == '$' {
+        variable(mut l, s, t)
+        return
+    }
+    if c == '"' || c == '\'' || c == '`' {
+        string(mut l, s, t, c)?
+        return
+    }
+    if c == '%' && percent(mut l, s, t)? { return }
+    if c == ':' && at(s, from + 1) != ':' && symbol(mut l, s, t)? { return }
+    if c == '/' && opens_literal(l, s) {
+        l.pos += 1
+        let dynamic = delimited(mut l, s, '/', '/', true)?
+        let to = l.pos - 1
+        l.pos = ident_end(s, l.pos)
+        emit(mut l, t, .Regex, from + 1, to, dynamic)
+        return
+    }
+    let next = at(s, from + 1)
+    if c == '?' && !after_value(l, s) && !is_space(next) && next != '\n' && !is_ident(at(s, from + 2)) {
+        l.pos += if next == '\\' { 3 } else { 2 }
+        let to = l.pos
+        emit(mut l, t, .Str, from + 1, to, false)
+        return
+    }
+    if c == '<' && next == '<' {
+        if heredoc_tag(l, s) is .Some(found) {
+            l.pos = found.1
+            l.heredocs.push(Heredoc { id: found.0.id.clone(), indented: found.0.indented, interp: found.0.interp })
+            emit(mut l, t, .Str, from, from, true)
+            return
+        }
+    }
+    l.pos += operator_len(s, from)
+    let end = l.pos
+    emit(mut l, t, .Op, from, end, false)
+}
+
+/// Tokenizes until the end of input, or until the `}` that closes an interpolation.
+priv fn run(mut l: Lexer, s: [u8], in_interpolation: bool) fails { SyntaxError } {
+    let opened_at = l.line
+    let depth: u64 = 0
+    while l.pos < s.len() {
+        let c = s[l.pos]
+        if is_space(c) {
+            l.sp = true
+            l.pos += 1
+        } else if c == '\n' {
+            newline(mut l, s)?
+        } else if c == ';' {
+            l.nl = true
+            l.pos += 1
+        } else if c == '#' {
+            l.pos = line_end(s, l.pos)
+        } else if c == '\\' && at(s, l.pos + 1) == '\n' {
+            l.pos += 2
+            l.line += 1
+            l.sp = true
+        } else if c == '\\' && at(s, l.pos + 1) == '\r' {
+            l.pos += 3
+            l.line += 1
+            l.sp = true
+        } else if c == '}' && in_interpolation && depth == 0 {
+            l.pos += 1
+            return
+        } else {
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+            token(mut l, s)?
+        }
+    }
+    if in_interpolation { fail SyntaxError { line: opened_at, why: "unterminated interpolation" } }
+    if !l.heredocs.is_empty() { fail SyntaxError { line: l.line, why: "unterminated heredoc" } }
+}
+
+pub fn lex(src: str) -> Vec<Token> fails { SyntaxError } {
+    let l = Lexer { pos: 0, line: 1, nl: true, sp: true, toks: [], heredocs: [] }
+    let s = std.bytes.of_str(src)
+    if has_at(s, 0, "\u{feff}") { l.pos = 3 }
+    skip_block_comment(mut l, s)?
+    run(mut l, s, false)?
+    let Lexer { toks, .. } = move l
+    toks
+}

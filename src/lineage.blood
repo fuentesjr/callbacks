@@ -1,0 +1,424 @@
+/// Walks a class's ancestors and concerns, collecting chain edits in the order Rails applies them.
+namespace callbacks
+
+/// Who last set an action's visibility. Later classes outrank earlier ones, and within a class
+/// prepended modules outrank its own methods, which outrank included modules.
+@derive(Copy)
+priv struct Access {
+    vis: callbacks.ruby.Visibility
+    rank: u64
+}
+
+/// Everything known about one class once its ancestors and concerns are merged.
+pub struct Lineage {
+    pub name: str
+    pub kind: TargetKind
+    pub file: str
+    /// Local classes, root first.
+    pub ancestors: Vec<str>
+    pub concerns: Vec<str>
+    /// Constants the app uses but does not define.
+    pub external: Vec<str>
+    pub directives: Vec<Directive>
+    pub warnings: Vec<str>
+    /// Whether something that could hold callbacks was out of reach.
+    pub incomplete: bool
+    priv methods: Map<str, Access>
+}
+
+priv struct Walk {
+    out: Lineage
+    macros: bool
+    /// Rank of the class being walked.
+    level: u64
+    /// How many `normalizes` edits lead the directives.
+    normalized: u64
+    /// Whether the class being walked has registered [[DESTROY_JOBS]], which Rails does once per class.
+    enqueues: bool
+    /// Classes and modules walked so far, furthest ancestor first.
+    reach: Vec<str>
+    /// Modules the class or an ancestor is extended with.
+    extended: Vec<str>
+    /// Modules already in front of the class being walked.
+    in_front: Vec<str>
+    /// Classes whose parents are being walked, to stop at an inheritance cycle.
+    visiting: Vec<str>
+}
+
+pub fn trace(ix: Index, name: str, macros: bool) -> Lineage {
+    let ids = ix.definitions(name)
+    let file = if ids.is_empty() { "" } else { ix.defs[ids[0]].file.clone() }
+    let w = Walk {
+        out: Lineage {
+            name: name.clone(), kind: match ix.kind(name) { .Controller => .Controller, _ => .Model }, file: move file,
+            ancestors: [], concerns: [], external: [], directives: [], warnings: [], incomplete: false, methods: Map.new(),
+        },
+        macros, level: 0, normalized: 0, enqueues: false, reach: [], extended: [], in_front: [], visiting: [],
+    }
+    walk_class(mut w, ix, name)
+    let Walk { out, .. } = move w
+    out
+}
+
+/// The public actions of a controller, in definition order.
+pub fn Lineage.actions(l: Lineage) -> Vec<str> {
+    let out: Vec<str> = []
+    l.methods.for_each { name, access =>
+        // Ruby makes these private wherever they are defined.
+        let internal = name == "initialize" || name == "initialize_copy" || name == "respond_to_missing?"
+        if access.vis == callbacks.ruby.Visibility.Public && !internal { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn Walk.warn(mut w: Walk, site: Site, text: str) { w.out.warnings.push("${site.long()}: $text") }
+
+priv fn Walk.unresolved(mut w: Walk, site: Site, why: str) {
+    w.warn(site, "unresolved: $why")
+    w.out.incomplete = true
+    w.out.directives.push(.Unresolved { why: why.clone(), site: site.clone() })
+}
+
+priv fn Walk.external(mut w: Walk, site: Site, name: str, role: str) {
+    if !w.out.external.contains(name) { w.out.external.push(name.clone()) }
+    if is_framework(name) { return }
+    w.warn(site, "$role is not defined under the load paths [external: $name]")
+    w.out.incomplete = true
+}
+
+priv fn Walk.set_access(mut w: Walk, name: str, vis: callbacks.ruby.Visibility, layer: u64) {
+    let rank = w.level * 3 + layer
+    if w.out.methods.get_view(name) is .Some(old) && old.rank > rank { return }
+    w.out.methods.insert(name.clone(), Access { vis, rank })
+}
+
+priv fn walk_class(mut w: Walk, ix: Index, name: str) {
+    let ids = ix.definitions(name)
+    let site = if ids.is_empty() {
+        Site { owner: name.clone(), file: "", line: 0 }
+    } else {
+        Site { owner: name.clone(), file: ix.defs[ids[0]].file.clone(), line: ix.defs[ids[0]].decl.line }
+    }
+    match ix.parent(name) {
+        .None => {},
+        .Local(parent) => {
+            w.visiting.push(name.clone())
+            if w.visiting.contains(parent) {
+                w.unresolved(site, "`$name` inherits from itself")
+            } else {
+                walk_class(mut w, ix, parent)
+            }
+        },
+        .External(parent) => w.external(site, parent, "the superclass of $name"),
+        .Dynamic(src) => {
+            if !is_value_class(src) { w.unresolved(site, "superclass `$src`") }
+        },
+    }
+    w.level = w.out.ancestors.len()
+    w.in_front.clear()
+    w.enqueues = false
+    w.out.ancestors.push(name.clone())
+    note_reopened(mut w, ix, name, ids)
+    for id in ids {
+        let scopes = scopes_of(ix.defs[id].decl)
+        walk_body(mut w, ix, ix.defs[id].decl.body, name, ix.defs[id].file, scopes, OWN)
+    }
+    w.reach.push(name.clone())
+}
+
+priv const INCLUDED: u64 = 0
+priv const OWN: u64 = 1
+priv const PREPENDED: u64 = 2
+
+/// The scopes a constant inside `d` is looked up in, outermost first.
+priv fn scopes_of(d: callbacks.ruby.Decl) -> Vec<str> {
+    let scopes = d.nesting.clone()
+    scopes.push(d.name.clone())
+    scopes
+}
+
+priv fn note_reopened(mut w: Walk, ix: Index, name: str, ids: Vec<u64>) {
+    let files: Vec<str> = []
+    for id in ids {
+        let d = ix.defs[id].decl
+        if !d.patch && !d.body.is_empty() && !files.contains(ix.defs[id].file) { files.push(ix.defs[id].file.clone()) }
+    }
+    if files.len() > 1 { w.out.warnings.push("$name is defined in ${files.len()} files, merged in order: ${std.text.join(files, ", ")}") }
+}
+
+/// Applies the statements of a class body, or of a module applied to a class.
+priv fn walk_body(
+    mut w: Walk, ix: Index, body: Vec<callbacks.ruby.Stmt>, owner: str, file: str, scopes: Vec<str>, layer: u64,
+) {
+    for s in body { walk_one(mut w, ix, s, owner, file, scopes, layer) }
+}
+
+priv fn walk_one(
+    mut w: Walk, ix: Index, s: callbacks.ruby.Stmt, owner: str, file: str, scopes: Vec<str>, layer: u64,
+) {
+    let site = Site { owner: owner.clone(), file: file.clone(), line: s.line }
+    match s.node {
+        .Method { name, vis } => w.set_access(name, vis, layer),
+        .SetVisibility { names, vis } => for name in names { w.set_access(name, vis, layer) },
+        .Alias { name, old } => {
+            // An alias keeps the visibility its target has at that line.
+            let vis = match w.out.methods.get_view(old) {
+                .Some(access) => access.vis,
+                .None => callbacks.ruby.Visibility.Public,
+            }
+            w.set_access(name, vis, layer)
+        },
+        // Rails runs a concern's hooks when the module is applied; see `walk_module`.
+        .Hook { .. } => {},
+        .Dynamic { why, affects, hook } => {
+            if hook.is_empty() { w.hidden(site, why, affects) } else { run_hook(mut w, ix, s, site, "inherited") }
+        },
+        .HookCalls { .. } => run_hook(mut w, ix, s, site, "inherited"),
+        .HelperCall { path, name } => {
+            if ix.resolve(path, scopes, w.lookup_path(owner), "") is .Some(target) && ix.helper_on(target, name) is .Some(affects) {
+                w.hidden(site, "`$path.$name` is handed the class and ${effect_of(affects)}", affects)
+            }
+        },
+        .Call(call) => if callbacks.ruby.is_mixin(call.name) {
+            let prepended = call.name == "prepend"
+            walk_mixins(mut w, ix, call, site, scopes, prepended, if prepended { PREPENDED } else { INCLUDED })
+        } else if !is_known(call.name) && w.helper(ix, call.name) is .Some(affects) {
+            w.hidden(site, "`${call.name}` is a helper that ${effect_of(affects)}", affects)
+        } else {
+            for d in move directives(w.out.kind, call, site, w.macros) {
+                if d is .Unresolved { why, .. } {
+                    w.unresolved(site, why)
+                } else if d is .Nested { name, .. } {
+                    if !w.reveal_save_hook(name, site) { w.unresolved(site, "`${call.name} :$name`, whose association was not found") }
+                } else if call.name == "normalizes" {
+                    // `ActiveRecord::Base` registers the callback, ahead of anything the app does.
+                    w.out.directives.insert(w.normalized, move d) ?? ()
+                    w.normalized += 1
+                } else {
+                    if d is .Add { cb, .. } && cb.name == DESTROY_JOBS {
+                        if w.enqueues { continue }
+                        w.enqueues = true
+                    }
+                    w.out.directives.push(move d)
+                }
+            }
+        },
+    }
+}
+
+/// Shows the save hook that association `name` registered. Returns whether there is one.
+priv fn Walk.reveal_save_hook(mut w: Walk, name: str, site: Site) -> bool {
+    let found = false
+    for i in 0..w.out.directives.len() {
+        let shown = match w.out.directives[i] {
+            .Add { cb, .. } => cb.clone(),
+            _ => continue,
+        }
+        if shown.name != "autosave :$name" { continue }
+        found = true
+        if !shown.hidden { continue }
+        shown.hidden = false
+        shown.macro_src = "accepts_nested_attributes_for"
+        shown.site = site.clone()
+        w.out.directives[i] = .Add { cb: move shown, front: false, raw: false }
+    }
+    found
+}
+
+priv fn Walk.helper(w: Walk, ix: Index, name: str) -> Option<callbacks.ruby.Affects> {
+    let owners = w.out.ancestors.clone()
+    for list in [w.out.concerns.clone(), w.out.external.clone(), w.extended.clone()] {
+        for owner in list { owners.push(owner.clone()) }
+    }
+    ix.helper(name, owners, w.out.incomplete)
+}
+
+priv fn effect_of(a: callbacks.ruby.Affects) -> str {
+    match a {
+        .Chain | .Macros => "registers callbacks",
+        .Actions => "may define an action",
+    }
+}
+
+/// Reports code whose effect cannot be read, if this class could feel it.
+priv fn Walk.hidden(mut w: Walk, site: Site, why: str, affects: callbacks.ruby.Affects) {
+    let matters = match affects {
+        .Chain => true,
+        .Macros => w.macros,
+        .Actions => w.out.kind == TargetKind.Controller,
+    }
+    if matters { w.unresolved(site, why) }
+}
+
+priv fn is_known(name: str) -> bool {
+    callbacks.ruby.is_callback_dsl(name) || callbacks.ruby.is_macro(name) || callbacks.ruby.is_association(name)
+}
+
+/// Where Ruby looks for a constant after the lexical scopes: the ancestors of the class being
+/// walked, nearest first. Code in a module does not see them.
+priv fn Walk.lookup_path(w: Walk, owner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.out.ancestors.is_empty() || w.out.ancestors[w.out.ancestors.len() - 1] != owner { return out }
+    for k in 0..w.reach.len() { out.push(w.reach[w.reach.len() - 1 - k].clone()) }
+    out
+}
+
+/// Applies an `include`, `prepend` or `extend`. A module's own mixins pass on the `prepended` mode
+/// and layer of the module.
+priv fn walk_mixins(
+    mut w: Walk, ix: Index, call: callbacks.ruby.Call, site: Site, scopes: Vec<str>, prepended: bool, layer: u64,
+) {
+    if !call.dynamic.is_empty() {
+        w.unresolved(site, "`${call.name}` with `${call.dynamic}`")
+        return
+    }
+    let extended = call.name == "extend"
+    let ancestors = w.lookup_path(site.owner)
+    // `include A, B` includes `B` first, so `A` ends up closer to the class.
+    let i = call.args.len()
+    while i > 0 {
+        i -= 1
+        let src = call.args[i].src.clone()
+        if call.args[i].value is .Const(path) {
+            match ix.resolve(path, scopes, ancestors, "") {
+                .Some(name) => if extended {
+                    run_ruby_hooks(mut w, ix, name, "extended")
+                    for m in ix.with_mixins(name) {
+                        run_hooks_in(mut w, ix, m, "ClassMethods.inherited")
+                        w.extended.push(m.clone())
+                    }
+                } else {
+                    walk_module(mut w, ix, name, prepended, layer)
+                },
+                .None => w.external(site, if path.starts_with("::") { path[2..].clone() } else { path.clone() }, "a mixin"),
+            }
+        } else if src != "self" && !src.starts_with("Rails.application.routes") {
+            w.unresolved(site, "`${call.name} $src`")
+        }
+    }
+}
+
+/// Runs a module's `def self.included(base)` or similar.
+priv fn run_ruby_hooks(mut w: Walk, ix: Index, name: str, event: str) {
+    run_hooks_in(mut w, ix, name, event)
+    // The hook can also come from a module that this one is extended with.
+    if event.starts_with("ClassMethods.") { return }
+    for from in ix.mixins_of(name, true) {
+        for m in ix.with_mixins(from) { run_hooks_in(mut w, ix, m, "ClassMethods.$event") }
+    }
+}
+
+priv fn run_hooks_in(mut w: Walk, ix: Index, name: str, event: str) {
+    for id in ix.definitions(name) {
+        for s in ix.defs[id].decl.body {
+            run_hook(mut w, ix, s, Site { owner: name.clone(), file: ix.defs[id].file.clone(), line: s.line }, event)
+        }
+    }
+}
+
+/// Reports statement `s` if it is the hook `event` and changes the class.
+priv fn run_hook(mut w: Walk, ix: Index, s: callbacks.ruby.Stmt, site: Site, event: str) {
+    // `inherited` runs for the subclasses of the class being walked, not for that class.
+    if event.ends_with("inherited") && w.out.ancestors[w.out.ancestors.len() - 1] == w.out.name { return }
+    match s.node {
+        .Dynamic { why, affects, hook } => if hook == event { w.hidden(site, why, affects) },
+        .HookCalls { hook, calls } => if hook == event {
+            for callee in calls {
+                if ix.helpers.lookup(callee) is .Some(affects) {
+                    w.hidden(site, "`self.$event` calls `$callee`, which ${effect_of(affects)}", affects)
+                    return
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// How a module's own `prepend` behaves. A concern hands its concerns on to the class, below
+/// itself. Anywhere else Ruby puts the module in front of the one that prepends it.
+@derive(Copy)
+priv enum Mixins { HandedOn, Included, InFront }
+
+priv fn walk_own_mixins(mut w: Walk, ix: Index, name: str, which: Mixins, prepended: bool, layer: u64) {
+    let concern = ix.is_concern(name)
+    let wanted: Vec<(callbacks.ruby.Call, Site, Vec<str>)> = []
+    for id in ix.definitions(name) {
+        let scopes = scopes_of(ix.defs[id].decl)
+        for s in ix.defs[id].decl.body {
+            if s.node is .Call(call) && (call.name == "include" || call.name == "prepend") {
+                let site = Site { owner: name.clone(), file: ix.defs[id].file.clone(), line: s.line }
+                if !call.dynamic.is_empty() {
+                    if which is .Included { wanted.push((call.clone(), site.clone(), scopes.clone())) }
+                    continue
+                }
+                // Ruby applies the last argument first.
+                for k in 0..call.args.len() {
+                    let arg = call.args[call.args.len() - 1 - k].clone()
+                    let handed_on = concern && call.name == "prepend" && {
+                        match arg.value {
+                            .Const(path) => ix.is_concern(ix.resolve(path, scopes, [], "") ?? ""),
+                            _ => false,
+                        }
+                    }
+                    let matches = match which {
+                        .HandedOn => handed_on,
+                        .Included => call.name == "include",
+                        .InFront => call.name == "prepend" && !handed_on,
+                    }
+                    if !matches { continue }
+                    let one = call.clone()
+                    one.args = [move arg]
+                    wanted.push((move one, site.clone(), scopes.clone()))
+                }
+            }
+        }
+    }
+    // Each concern a concern prepends goes ahead of the ones before it.
+    if which is .HandedOn { wanted.reverse() }
+    for (call, site, scopes) in wanted { walk_mixins(mut w, ix, call, site, scopes, prepended, layer) }
+}
+
+priv fn walk_module(mut w: Walk, ix: Index, name: str, prepended: bool, layer: u64) {
+    // Ruby ignores a second include of a module that an ancestor already has. A second prepend
+    // still puts its methods in front of the subclass, but Rails does not run its hooks again.
+    let seen = w.out.concerns.contains(name)
+    if layer == PREPENDED {
+        if w.in_front.contains(name) { return }
+        w.in_front.push(name.clone())
+    } else if seen {
+        return
+    }
+    let ids = ix.definitions(name)
+    if !seen {
+        w.out.concerns.push(name.clone())
+        w.reach.push(name.clone())
+        note_reopened(mut w, ix, name, ids)
+    }
+    // A concern's own dependencies apply before its `included` block.
+    walk_own_mixins(mut w, ix, name, .HandedOn, prepended, layer)
+    walk_own_mixins(mut w, ix, name, .Included, prepended, layer)
+    if !seen { run_ruby_hooks(mut w, ix, name, if prepended { "prepended" } else { "included" }) }
+    if !seen { run_ruby_hooks(mut w, ix, "$name::ClassMethods", "ClassMethods.inherited") }
+    if !seen { run_ruby_hooks(mut w, ix, name, "ClassMethods.inherited") }
+    for id in ids {
+        let scopes = scopes_of(ix.defs[id].decl)
+        for s in ix.defs[id].decl.body {
+            match s.node {
+                .Method { .. } | .SetVisibility { .. } | .Alias { .. } => {
+                    walk_one(mut w, ix, s, name, ix.defs[id].file, scopes, layer)
+                },
+                _ if seen => {},
+                .Hook { prepended: on_prepend, body } => if on_prepend == prepended {
+                    walk_body(mut w, ix, body, name, ix.defs[id].file, scopes, OWN)
+                },
+                // In a module body, `self` and `extend` mean the module, not the class.
+                .HelperCall { .. } => {},
+                .Call(call) => if !callbacks.ruby.is_mixin(call.name) {
+                    walk_one(mut w, ix, s, name, ix.defs[id].file, scopes, layer)
+                },
+                _ => walk_one(mut w, ix, s, name, ix.defs[id].file, scopes, layer),
+            }
+        }
+    }
+    walk_own_mixins(mut w, ix, name, .InFront, prepended, layer)
+}

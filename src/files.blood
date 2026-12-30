@@ -1,0 +1,49 @@
+/// Finds the Rails root and the Ruby files under it.
+namespace callbacks
+
+/// Searched with their subdirectories, so `app/models/concerns` is included.
+pub const DEFAULT_LOAD_PATHS: [str; 3] = ["app/controllers", "app/models", "lib"]
+
+/// `cwd`, or its nearest ancestor that holds `config/application.rb`.
+pub fn find_root(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, "config/application.rb")) ?? false { return dir }
+        let up = std.path.parent(dir) ?? return cwd.clone()
+        if up == dir || up.is_empty() { return cwd.clone() }
+        dir = up
+    }
+    dir
+}
+
+/// Whether `path` is a directory, following symbolic links.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.list(path) ?? return false
+    true
+}
+
+/// Adds every `.rb` file under `root/dir` to `out`, relative to `root`. Linked directories are
+/// not followed, so a link cycle cannot loop.
+pub fn ruby_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(std.path.join(root, dir))? {
+        let path = if dir.is_empty() || dir == "." { e.name.clone() } else { "$dir/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            ruby_files(root, path, mut out)?
+        } else if e.name.ends_with(".rb") {
+            out.push(move path)
+        }
+    }
+}
+
+/// Whether Rails runs `after_commit` callbacks last-registered first under this app's settings.
+pub fn detect_reverse_commits(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    if is_dir(std.path.join(root, "config/initializers")) { ruby_files(root, "config/initializers", mut files)? }
+    files.sort()
+    let reverse = configured_reverse(std.sys.Fs.read_text(std.path.join(root, "config/application.rb")) ?? "", false)
+    for f in files {
+        let text = std.sys.Fs.read_text(std.path.join(root, f)) ?? continue
+        reverse = configured_reverse(text, reverse)
+    }
+    reverse
+}

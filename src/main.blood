@@ -1,0 +1,459 @@
+/// The `callbacks` command: reads targets, resolves their chains and reports them.
+namespace callbacks
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Event { Create, Update, Destroy, Validation, All }
+
+/// Trace and audit Rails callback chains without booting Rails.
+@derive(cli.Command)
+@cli.Command(
+    name: "callbacks",
+    after_help: "Targets: Admin::RefundsController#create, Admin::RefundsController, Invoice, a .rb file or a directory.\nWith `-`, or with no targets and piped input, targets are read from standard input, one per line.\n\nExit codes: 0 success, 1 audit or --strict failure, 2 bad usage or unknown target, 3 unreadable file.",
+)
+pub struct Options {
+    @cli.Command(positional: true, help: "Classes, actions, files or directories")
+    target: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Rails root (default: nearest directory with config/application.rb)")
+    root: Option<str>,
+    @cli.Command(value_name: "DIR", help: "Also look for constants under this directory (repeatable)")
+    load_path: Vec<str>,
+    @cli.Command(help: "Scan app/controllers, or keep only controllers among the targets")
+    controllers: bool,
+    @cli.Command(help: "Scan app/models, or keep only models among the targets")
+    models: bool,
+    @cli.Command(help: "Scan both controllers and models")
+    all: bool,
+    @cli.Command(value_name: "EVENT", default: "all", help: "Model lifecycle to resolve")
+    on: Event,
+    @cli.Command(value_name: "NAME", help: "Keep only this phase, such as before_action (repeatable)")
+    phase: Vec<str>,
+    @cli.Command(value_name: "CALLBACK", help: "Report only targets that never run this callback; exit 1 if any")
+    missing: Option<str>,
+    @cli.Command(require: "missing", help: "With --missing, count callbacks that a guard could stop as missing")
+    unconditional: bool,
+    @cli.Command(value_name: "PATTERN", help: "Keep chains with a callback or macro matching this extended regex")
+    grep: Option<str>,
+    @cli.Command(help: "Leave out callbacks that Rails macros register")
+    no_macros: bool,
+    @cli.Command(help: "Leave skipped callbacks out of the tree")
+    no_skipped: bool,
+    @cli.Command(value_name: "MODE", default: "auto", help: "Order of after_commit and after_rollback")
+    commit_order: CommitOrder,
+    @cli.Command(value_name: "FORMAT", default: "tree", help: "Output format")
+    format: Format,
+    @cli.Command(help: "Exit 1 if anything that could hold callbacks cannot be resolved")
+    strict: bool,
+    @cli.Command(help: "Disable color")
+    no_color: bool,
+}
+
+/// What a command-line target names.
+@derive(Eq, Show)
+pub enum Target {
+    Class { name: str }
+    Action { class: str, name: str }
+    Path { path: str }
+}
+
+priv fn is_constant(s: str) -> bool {
+    for part in s.split("::") {
+        let b = std.bytes.of_str(part)
+        if b.is_empty() || b[0] < 'A' || b[0] > 'Z' { return false }
+        for c in b {
+            let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+            if !word { return false }
+        }
+    }
+    true
+}
+
+pub fn Target.parse(text: str) -> Target {
+    let name = if text.starts_with("::") { text[2..].clone() } else { text.clone() }
+    if is_constant(name) { return .Class(move name) }
+    let at = name.find("#") ?? return .Path(text.clone())
+    let class = name[..at].clone()
+    let action = name[at + 1..].clone()
+    if is_constant(class) && !action.is_empty() { return .Action { class: move class, name: move action } }
+    .Path(text.clone())
+}
+
+/// Collects what went wrong. The most serious problem decides the exit code.
+priv struct Run {
+    code: u8
+    seen: Set<str>
+    /// Unreadable files already reported as errors.
+    blamed: Set<str>
+}
+
+priv fn Run.error(mut r: Run, code: u8, text: str) needs { Diagnostics } {
+    r.code = std.num.max(r.code, code)
+    r.say("error: $text")
+}
+
+priv fn Run.unreadable(mut r: Run, b: BadFile, text: str) needs { Diagnostics } {
+    let _ = r.blamed.insert(b.path.clone())
+    r.error(UNREADABLE, text)
+}
+
+/// Emits a line once, however many targets run into it.
+priv fn Run.say(mut r: Run, text: str) needs { Diagnostics } {
+    if r.seen.insert(text.clone()) { Diagnostics.emit(text) }
+}
+
+pub const FAILED: u8 = 1
+pub const USAGE: u8 = 2
+pub const UNREADABLE: u8 = 3
+
+/// The class to resolve and, for a controller, the one action asked for.
+priv struct Request {
+    class: str
+    action: Option<str>
+    /// Named on the command line, rather than found in a file.
+    direct: bool
+}
+
+priv struct Plan {
+    root: str
+    /// Files to index, relative to `root`.
+    files: Vec<str>
+    /// Files named by a target. Failing to parse one is an error, not a warning.
+    named: Set<str>
+    /// Targets in order, with each path already expanded to files.
+    items: Vec<Item>
+}
+
+priv enum Item {
+    One { request: Request }
+    Files { paths: Vec<str> }
+}
+
+/// Runs the command and returns its exit code.
+pub fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Diagnostics, Output } fails { std.sys.IoError } {
+    let r = Run { code: 0, seen: Set.new(), blamed: Set.new() }
+    for p in o.phase {
+        if !is_phase(p) { r.error(USAGE, "unknown phase `$p`; use a name such as before_action or after_commit") }
+    }
+    let pattern = Option<regex.Matcher>.None
+    if o.grep is .Some(text) {
+        match move (try regex.Matcher.compile(text, regex.CompileOptions { dialect: .PosixEre })) {
+            .Ok(m) => pattern = .Some(move m),
+            .Err(e) => r.error(USAGE, "bad --grep pattern: ${e.why}"),
+        }
+    }
+    if r.code != 0 { return r.code }
+    let texts = read_targets(o, mut r)?
+    if r.code != 0 { return r.code }
+    let .Some(plan) = make_plan(o, texts, mut r)? else { return r.code }
+    let ix = load_index(plan)
+    let requests = find_requests(o, plan, ix, mut r)
+    let reverse = match o.commit_order {
+        .Defined => false,
+        .Reverse => true,
+        .Auto => detect_reverse_commits(plan.root)?,
+    }
+    let missing = match o.missing {
+        .Some(name) => if name.starts_with(":") { name[1..].clone() } else { name.clone() },
+        .None => "",
+    }
+    let shown: Vec<Chain> = []
+    let absent: Vec<str> = []
+    for q in requests {
+        let l = trace(ix, q.class, !o.no_macros)
+        for w in l.warnings { r.say("warning: $w") }
+        report_bad_parents(l, ix, mut r)
+        if o.strict && l.incomplete { r.code = std.num.max(r.code, FAILED) }
+        let chains = chains_for(o, q, l, reverse, mut r)
+        if pattern is .Some(m) { chains.retain { c => matches(c, m) } }
+        if missing.is_empty() {
+            shown.append_move(move chains)
+        } else {
+            keep_missing(move chains, missing, o.unconditional, mut shown, mut absent)
+        }
+    }
+    for b in ix.bad {
+        if plan.named.contains(b.path) {
+            r.unreadable(b, "cannot read ${b.path}: ${b.why}")
+        } else if !r.blamed.contains(b.path) {
+            r.say("warning: cannot read ${b.path}: ${b.why}")
+        }
+    }
+    if !absent.is_empty() { r.code = std.num.max(r.code, FAILED) }
+    if !missing.is_empty() && o.format == Format.Plain {
+        for a in absent { Output.write("$a\n")? }
+        return r.code
+    }
+    let style = Style { color: use_color(o), show_skipped: !o.no_skipped, reverse_commits: reverse }
+    let text = render(shown, o.format, style)
+    if !text.is_empty() { Output.write(text)? }
+    r.code
+}
+
+priv fn use_color(o: Options) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let refused = (std.sys.Env.var("NO_COLOR") ?? "") != ""
+    !o.no_color && !refused && std.sys.Stdio.is_tty(1)
+}
+
+/// The targets as typed, with standard input read in place of `-`.
+priv fn read_targets(o: Options, mut r: Run) -> Vec<str> needs { std.sys.Stdio, Diagnostics } fails { std.sys.IoError } {
+    let scanning = o.all || o.controllers || o.models
+    let given = o.target.clone()
+    if given.is_empty() && !scanning {
+        if std.sys.Stdio.is_tty(0) {
+            r.error(USAGE, "no targets; name a class, file or directory, or pass --all (see --help)")
+            return []
+        }
+        given.push("-")
+    }
+    let out: Vec<str> = []
+    for t in given {
+        if t != "-" {
+            out.push(t.clone())
+            continue
+        }
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        for line in std.text.from_utf8_lossy(input.view_of()).lines() {
+            if !line.trim().is_empty() { out.push(line.trim()) }
+        }
+    }
+    out
+}
+
+priv fn make_plan(o: Options, texts: Vec<str>, mut r: Run) -> Option<Plan> needs { std.sys.Fs, Diagnostics } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let root = match o.root {
+        .Some(dir) => {
+            if !is_dir(dir) {
+                r.error(USAGE, "--root `$dir` is not a directory")
+                return .None
+            }
+            std.sys.Fs.resolve(dir)?
+        },
+        .None => find_root(cwd),
+    }
+    let plan = Plan { root: move root, files: [], named: Set.new(), items: [] }
+    for dir in DEFAULT_LOAD_PATHS {
+        if is_dir(std.path.join(plan.root, dir)) { ruby_files(plan.root, dir, mut plan.files)? }
+    }
+    for dir in o.load_path {
+        let full = std.path.join(plan.root, dir)
+        if !is_dir(full) {
+            r.error(USAGE, "--load-path `$dir` is not a directory")
+            return .None
+        }
+        ruby_files(plan.root, std.path.relative(plan.root, std.sys.Fs.resolve(full)?), mut plan.files)?
+    }
+    if texts.is_empty() && o.target.is_empty() {
+        if o.all || o.controllers { scan(mut plan, "app/controllers", mut r)? }
+        if o.all || o.models { scan(mut plan, "app/models", mut r)? }
+    }
+    for text in texts {
+        match Target.parse(text) {
+            .Class(name) => plan.items.push(.One(Request { class: name.clone(), action: .None, direct: true })),
+            .Action { class, name } => plan.items.push(.One(Request { class: class.clone(), action: .Some(name.clone()), direct: true })),
+            .Path(path) => add_path(mut plan, if o.root is .Some(_) { [plan.root.clone(), cwd.clone()] } else { [cwd.clone(), plan.root.clone()] }, path, mut r)?,
+        }
+    }
+    plan.files.sort()
+    plan.files.dedup()
+    .Some(move plan)
+}
+
+priv fn scan(mut plan: Plan, dir: str, mut r: Run) needs { std.sys.Fs, Diagnostics } fails { std.sys.IoError } {
+    if !is_dir(std.path.join(plan.root, dir)) {
+        r.error(USAGE, "no `$dir` directory under ${plan.root}")
+        return
+    }
+    let found: Vec<str> = []
+    ruby_files(plan.root, dir, mut found)?
+    add_files(mut plan, move found)
+}
+
+priv fn add_files(mut plan: Plan, move found: Vec<str>) {
+    for f in found {
+        plan.files.push(f.clone())
+        let _ = plan.named.insert(f.clone())
+    }
+    plan.items.push(.Files(move found))
+}
+
+/// Finds a path under the first of `bases` that has it: the working directory, then the Rails root,
+/// which is where `git diff --name-only` reports from. An explicit `--root` comes first.
+priv fn add_path(mut plan: Plan, bases: [str; 2], path: str, mut r: Run) needs { std.sys.Fs, Diagnostics } fails { std.sys.IoError } {
+    let full = std.path.join(bases[0], path)
+    if !(std.sys.Fs.exists(full) ?? false) { full = std.path.join(bases[1], path) }
+    if path.is_empty() || !(std.sys.Fs.exists(full) ?? false) {
+        r.error(USAGE, "target not found: $path")
+        return
+    }
+    let relative = std.path.relative(plan.root, std.sys.Fs.resolve(full)?)
+    if is_dir(full) {
+        let found: Vec<str> = []
+        ruby_files(plan.root, relative, mut found)?
+        add_files(mut plan, move found)
+    } else if path.ends_with(".rb") {
+        add_files(mut plan, [move relative])
+    } else {
+        r.say("note: $path is not a Ruby file; ignored")
+    }
+}
+
+priv fn load_index(plan: Plan) -> Index needs { std.sys.Fs } {
+    let ix = Index.new()
+    for f in plan.files {
+        let read = try { std.sys.Fs.read_text(std.path.join(plan.root, f))? } catch {
+            std.sys.IoError { kind, .. } => {
+                ix.bad.push(BadFile { path: f.clone(), why: "$kind" })
+                continue
+            },
+            std.Malformed { .. } => {
+                ix.bad.push(BadFile { path: f.clone(), why: "not valid UTF-8" })
+                continue
+            },
+        }
+        ix.add(f, read)
+    }
+    ix.finish()
+    ix
+}
+
+/// A constant that only looks external because its own file cannot be read is an error.
+priv fn report_bad_parents(l: Lineage, ix: Index, mut r: Run) needs { Diagnostics } {
+    for name in l.external {
+        if ix.bad_file_for(name) is .Some(b) {
+            r.unreadable(b, "${l.name} depends on $name, but ${b.path} cannot be read: ${b.why}")
+        }
+    }
+}
+
+priv fn find_requests(o: Options, plan: Plan, ix: Index, mut r: Run) -> Vec<Request> needs { Diagnostics } {
+    let out: Vec<Request> = []
+    let seen: Set<str> = Set.new()
+    let filtered = o.controllers != o.models && !o.all
+    for item in plan.items {
+        match item {
+            .One(q) => {
+                if !ix.defines(q.class) {
+                    match ix.bad_file_for(q.class) {
+                        .Some(b) => r.unreadable(b, "cannot read ${b.path}: ${b.why}"),
+                        .None => r.error(USAGE, "target not found: ${q.class}"),
+                    }
+                    continue
+                }
+                let controller = ix.kind(q.class) == TargetKind.Controller
+                if filtered && controller != o.controllers { continue }
+                let key = "${q.class}#${q.action ?? ""}"
+                if seen.insert(move key) { out.push(Request { class: q.class.clone(), action: q.action.clone(), direct: true }) }
+            },
+            .Files(paths) => {
+                for p in paths {
+                    for name in classes_in(ix, p) {
+                        let kind = ix.kind(name)
+                        if kind == TargetKind.Other || ix.is_abstract(name) { continue }
+                        if filtered && (kind == TargetKind.Controller) != o.controllers { continue }
+                        if seen.insert("$name#") { out.push(Request { class: name.clone(), action: .None, direct: false }) }
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The classes a file defines, leaving out those it only opens to nest others inside.
+priv fn classes_in(ix: Index, path: str) -> Vec<str> {
+    let found = [(d.decl.line, d.decl.name.clone()) for d in ix.defs
+        if d.file == path && !d.decl.is_module && !d.decl.namespace_only && !d.decl.patch]
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    [f.1.clone() for f in found]
+}
+
+/// Lifecycles outside the save and destroy pipelines, shown only when something uses them.
+priv const EXTRA_EVENTS: [str; 3] = ["initialize", "find", "touch"]
+
+priv fn chains_for(o: Options, q: Request, l: Lineage, reverse: bool, mut r: Run) -> Vec<Chain> needs { Diagnostics } {
+    let scopes: Vec<str> = []
+    if l.kind == TargetKind.Controller {
+        let actions = l.actions()
+        match q.action {
+            .None => {
+                if actions.is_empty() && q.direct { r.say("note: ${l.name} has no public actions") }
+                scopes = move actions
+            },
+            .Some(name) => if actions.contains(name) {
+                scopes.push(name.clone())
+            } else {
+                r.error(USAGE, "target not found: ${l.name}#$name is not a public action")
+            },
+        }
+    } else if q.action is .Some(name) {
+        r.error(USAGE, "target not found: ${l.name}#$name (${l.name} is not a controller)")
+    } else {
+        scopes = match o.on {
+            .Create => ["create"],
+            .Update => ["update"],
+            .Destroy => ["destroy"],
+            .Validation => ["validation"],
+            .All => ["create", "update", "destroy", "validation"],
+        }
+    }
+    let out: Vec<Chain> = []
+    for scope in scopes {
+        let c = resolve(l, scope, reverse)
+        c.keep_phases(o.phase)
+        out.push(move c)
+    }
+    if l.kind == TargetKind.Model && o.on == Event.All {
+        for scope in EXTRA_EVENTS {
+            let c = resolve(l, scope, reverse)
+            c.keep_phases(o.phase)
+            c.rows.retain { row => row.state != State.Unresolved }
+            if !c.rows.is_empty() { out.push(move c) }
+        }
+    }
+    out
+}
+
+priv fn found_in(m: regex.Matcher, text: str) -> bool { m.is_match_bytes_at(std.bytes.of_str(text), 0) }
+
+/// Whether a callback that runs in `c`, or the macro behind it, matches the pattern.
+priv fn matches(c: Chain, m: regex.Matcher) -> bool {
+    for row in c.rows {
+        if row.state == State.Active && (found_in(m, row.cb.name) || found_in(m, row.cb.macro_src)) { return true }
+    }
+    false
+}
+
+/// Keeps the chains of a target that never runs `name`. Each action is audited on its own, but a
+/// model is one target: running the callback in any selected lifecycle is enough.
+priv fn keep_missing(move chains: Vec<Chain>, name: str, unconditional: bool, mut shown: Vec<Chain>, mut absent: Vec<str>) {
+    let model = !chains.is_empty() && chains[0].kind == TargetKind.Model
+    if model {
+        for c in chains {
+            if c.runs(name, unconditional) { return }
+        }
+        absent.push(chains[0].target.clone())
+        shown.append_move(move chains)
+        return
+    }
+    for c in move chains {
+        if !c.runs(name, unconditional) {
+            absent.push(c.target.clone())
+            shown.push(move c)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let o = cli.parse_versioned<Options>("callbacks", VERSION, std.os.args())?
+        provide { Diagnostics.Stderr, Output.Stdout } { run(o)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("callbacks: error: $path: $kind")
+            UNREADABLE
+        },
+        u => cli.report(u),
+    }
+}

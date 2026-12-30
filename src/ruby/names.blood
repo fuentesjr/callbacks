@@ -1,0 +1,85 @@
+/// The class-body method names that can change a callback chain.
+namespace callbacks.ruby
+
+/// `before_action`, `skip_after_filter`, `after_create_commit`, `set_callback`, ...
+pub fn is_callback_dsl(name: str) -> bool {
+    match name {
+        "set_callback" | "skip_callback" | "reset_callbacks" => true,
+        "before_validation" | "after_validation" | "before_save" | "around_save" | "after_save" => true,
+        "before_create" | "around_create" | "after_create" => true,
+        "before_update" | "around_update" | "after_update" => true,
+        "before_destroy" | "around_destroy" | "after_destroy" => true,
+        "before_commit" | "after_commit" | "after_rollback" => true,
+        "after_create_commit" | "after_update_commit" | "after_destroy_commit" | "after_save_commit" => true,
+        "after_initialize" | "after_find" | "after_touch" => true,
+        _ => action_phase(name) is .Some(_),
+    }
+}
+
+/// How a controller callback method edits the chain.
+@derive(Copy, Eq)
+pub enum Edit { Append, Prepend, Skip }
+
+/// Splits a controller DSL name such as `prepend_before_filter` into its edit and phase.
+pub fn action_phase(name: str) -> Option<(Edit, str)> {
+    let edit = Edit.Append
+    let base = name.clone()
+    if name.starts_with("prepend_") {
+        edit = .Prepend
+        base = name["prepend_".len()..].clone()
+    } else if name.starts_with("append_") {
+        base = name["append_".len()..].clone()
+    } else if name.starts_with("skip_") {
+        edit = .Skip
+        base = name["skip_".len()..].clone()
+    }
+    match base {
+        "before_action" | "before_filter" => .Some((edit, "before_action")),
+        "after_action" | "after_filter" => .Some((edit, "after_action")),
+        "around_action" | "around_filter" => .Some((edit, "around_action")),
+        _ => .None,
+    }
+}
+
+/// Rails macros that always register callbacks.
+pub fn is_macro(name: str) -> bool {
+    match name {
+        "protect_from_forgery" | "skip_forgery_protection" | "http_basic_authenticate_with" => true,
+        "rate_limit" | "allow_browser" => true,
+        "normalizes" | "has_one_attached" | "has_many_attached" => true,
+        "accepts_nested_attributes_for" => true,
+        _ => false,
+    }
+}
+
+/// Associations register callbacks only when given one of [[is_association_option]].
+pub fn is_association(name: str) -> bool {
+    match name {
+        "has_many" | "has_one" | "belongs_to" | "has_and_belongs_to_many" => true,
+        _ => false,
+    }
+}
+
+pub fn is_association_option(key: str) -> bool {
+    match key {
+        "dependent" | "touch" | "counter_cache" | "autosave" => true,
+        _ => false,
+    }
+}
+
+pub fn is_eval(name: str) -> bool {
+    match name {
+        "class_eval" | "module_eval" | "instance_eval" | "class_exec" | "module_exec" | "eval" => true,
+        _ => false,
+    }
+}
+
+/// `extend`, `include` and `prepend` all give the mixed-in module a chance to register callbacks.
+pub fn is_mixin(name: str) -> bool { name == "include" || name == "prepend" || name == "extend" }
+
+pub fn is_send(name: str) -> bool {
+    match name {
+        "send" | "public_send" | "__send__" => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,437 @@
+/// Turns class-body calls into edits to a callback chain.
+namespace callbacks
+
+@derive(Eq, Show)
+pub struct Site {
+    /// The class or module the line belongs to.
+    pub owner: str
+    pub file: str
+    pub line: u64
+}
+
+pub fn Site.short(s: Site) -> str { "${s.owner}:${s.line}" }
+
+pub fn Site.long(s: Site) -> str { "${s.file}:${s.line}" }
+
+/// An option that limits when a callback runs.
+@derive(Eq, Show)
+pub struct Condition {
+    /// `only`, `except`, `on`, `if` or `unless`.
+    pub key: str
+    /// The value as written in Ruby.
+    pub src: str
+    /// The value without Ruby syntax where it has a plain form: `create,update`.
+    pub plain: str
+}
+
+pub fn Condition.is_guard(c: Condition) -> bool { c.key == "if" || c.key == "unless" }
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Explicit, Macro, Unresolved }
+
+/// One registered callback.
+pub struct Callback {
+    pub phase: str
+    pub name: str
+    pub origin: Origin
+    pub site: Site
+    /// The macro call that registered it, such as `belongs_to :account, touch: true`.
+    pub macro_src: str
+    pub only: Option<Vec<str>>
+    pub except: Option<Vec<str>>
+    pub on: Vec<str>
+    pub conditions: Vec<Condition>
+    /// Whether registering the same name again replaces this one. Blocks and instances never match.
+    pub named: bool
+    /// Where it was skipped for the current scope, or `""`.
+    pub skipped_by: str
+    /// Skips that depend on a runtime condition, as annotations.
+    pub maybe_skipped: Vec<str>
+    /// The save hook of an association that does not ask for `autosave`. [[Nested]] reveals it.
+    pub hidden: bool
+}
+
+pub enum Directive {
+    /// `front` registers ahead of everything else.
+    /// `raw` came from `set_callback`, which lacks the ordering that `after_save` and friends add.
+    Add { cb: Callback, front: bool, raw: bool }
+    /// `reset_callbacks :save` removes every callback of an event.
+    Reset { event: str, site: Site }
+    Skip { phase: str, name: str, site: Site, limits: Limits }
+    /// `accepts_nested_attributes_for`: turns on the save hook that the association registered.
+    Nested { name: str, site: Site }
+    Unresolved { why: str, site: Site }
+}
+
+/// The options shared by every callback method.
+pub struct Limits {
+    pub only: Option<Vec<str>>
+    pub except: Option<Vec<str>>
+    pub on: Vec<str>
+    pub conditions: Vec<Condition>
+    pub prepend: bool
+}
+
+/// An option such as `only: ACTIONS` whose value is not visible in the source.
+pub struct Opaque { pub src: str }
+
+priv fn value_names(a: callbacks.ruby.Arg) -> Option<Vec<str>> {
+    match a.value {
+        .Name(text) => .Some([text.clone()]),
+        .Names(all) => .Some(all.clone()),
+        _ => .None,
+    }
+}
+
+priv fn Limits.read(opts: Vec<callbacks.ruby.Opt>) -> Limits fails { Opaque } {
+    let l = Limits { only: .None, except: .None, on: [], conditions: [], prepend: false }
+    for o in opts {
+        let key = o.key.clone()
+        if key == "prepend" {
+            l.prepend = o.arg.value is .True
+            if !l.prepend && !(o.arg.value is .False) { fail Opaque { src: "prepend: ${o.arg.src}" } }
+        }
+        if key != "only" && key != "except" && key != "on" && key != "if" && key != "unless" { continue }
+        if o.arg.value is .False { continue }
+        let names = value_names(o.arg)
+        if key != "if" && key != "unless" {
+            let all = names.clone() ?? fail Opaque { src: "$key: ${o.arg.src}" }
+            match key {
+                "only" => l.only = .Some(all.clone()),
+                "except" => l.except = .Some(all.clone()),
+                _ => l.on = all.clone(),
+            }
+        }
+        let plain = match names {
+            .Some(all) => std.text.join(all, ","),
+            .None => o.arg.src.clone(),
+        }
+        l.conditions.push(Condition { key: move key, src: o.arg.src.clone(), plain: move plain })
+    }
+    l
+}
+
+priv fn Limits.callback(l: Limits, phase: str, name: str, origin: Origin, site: Site) -> Callback {
+    Callback {
+        phase: phase.clone(), name: name.clone(), origin, site: site.clone(), macro_src: "",
+        only: l.only.clone(), except: l.except.clone(), on: l.on.clone(), conditions: l.conditions.clone(),
+        named: true, skipped_by: "", maybe_skipped: [], hidden: false,
+    }
+}
+
+priv struct Filter { name: str, named: bool }
+
+/// The callbacks named by `args[from..]`, plus the block if there is one.
+priv fn filters(c: callbacks.ruby.Call, from: u64, site: Site) -> Vec<Filter> fails { Opaque } {
+    let out: Vec<Filter> = []
+    for i in from..c.args.len() {
+        match c.args[i].value {
+            .Name(text) => out.push(Filter { name: text.clone(), named: true }),
+            .Const(path) => out.push(Filter { name: path.clone(), named: true }),
+            .Instance(path) => out.push(Filter { name: path.clone(), named: false }),
+            .Lambda => out.push(Filter { name: "<lambda@${site.long()}>", named: false }),
+            _ => fail Opaque { src: c.args[i].src.clone() },
+        }
+    }
+    if c.block { out.push(Filter { name: "<block@${site.long()}>", named: false }) }
+    if out.is_empty() { fail Opaque { src: "no callback named" } }
+    out
+}
+
+pub const MODEL_PHASES: [str; 20] = [
+    "before_validation", "after_validation", "before_save", "around_save", "after_save", "before_create",
+    "around_create", "after_create", "before_update", "around_update", "after_update", "before_destroy",
+    "around_destroy", "after_destroy", "before_commit", "after_commit", "after_rollback", "after_initialize",
+    "after_find", "after_touch",
+]
+
+pub const ACTION_PHASES: [str; 3] = ["before_action", "around_action", "after_action"]
+
+priv fn is_model_phase(name: str) -> bool {
+    for p in MODEL_PHASES {
+        if p == name { return true }
+    }
+    false
+}
+
+pub fn is_phase(name: str) -> bool {
+    for p in ACTION_PHASES {
+        if p == name { return true }
+    }
+    is_model_phase(name)
+}
+
+/// `after_create_commit` is `after_commit` with `on: :create`.
+priv fn commit_shorthand(name: str) -> Option<Vec<str>> {
+    match name {
+        "after_create_commit" => .Some(["create"]),
+        "after_update_commit" => .Some(["update"]),
+        "after_destroy_commit" => .Some(["destroy"]),
+        "after_save_commit" => .Some(["create", "update"]),
+        _ => .None,
+    }
+}
+
+/// What a class-body call does to a chain, before asking which kind of class it is in.
+priv enum Rule {
+    Action { edit: callbacks.ruby.Edit, phase: str }
+    Lifecycle { phase: str }
+    CommitShorthand { on: Vec<str> }
+    SetCallback,
+    SkipCallback,
+    ResetCallbacks,
+    Macro,
+    None,
+}
+
+priv fn rule_for(name: str) -> Rule {
+    if name == "set_callback" { return .SetCallback }
+    if name == "skip_callback" { return .SkipCallback }
+    if name == "reset_callbacks" { return .ResetCallbacks }
+    if callbacks.ruby.action_phase(name) is .Some(found) { return .Action { edit: found.0, phase: found.1.clone() } }
+    if commit_shorthand(name) is .Some(on) { return .CommitShorthand(on.clone()) }
+    if is_model_phase(name) { return .Lifecycle(name.clone()) }
+    if callbacks.ruby.is_macro(name) || callbacks.ruby.is_association(name) { return .Macro }
+    .None
+}
+
+/// The edits `call` makes to the chain of a `kind` class. A call that means nothing there makes none.
+pub fn directives(kind: TargetKind, call: callbacks.ruby.Call, site: Site, macros: bool) -> Vec<Directive> {
+    match try read_directives(kind, call, site, macros) {
+        .Ok(all) => return all,
+        .Err(e) => return [.Unresolved { why: "`${call.name}` with `${e.src}`", site: site.clone() }],
+    }
+}
+
+priv fn read_directives(kind: TargetKind, call: callbacks.ruby.Call, site: Site, macros: bool) -> Vec<Directive> fails { Opaque } {
+    match (kind, rule_for(call.name)) {
+        (.Controller, .Action { edit: .Skip, phase }) => skips(call, 0, phase, site)?,
+        (.Controller, .Action { edit, phase }) => {
+            let front = edit == callbacks.ruby.Edit.Prepend
+            adds(call, 0, phase, [], front, false, site)?
+        },
+        (.Model, .Lifecycle(phase)) => adds(call, 0, phase, [], false, false, site)?,
+        (.Model, .CommitShorthand(on)) => adds(call, 0, "after_commit", on, false, false, site)?,
+        (.Controller, .SetCallback) | (.Model, .SetCallback) => {
+            let (phase, from) = event_phase(call)?
+            if !is_phase(phase) { return [] }
+            adds(call, from, phase, [], false, true, site)?
+        },
+        (.Controller, .SkipCallback) | (.Model, .SkipCallback) => {
+            let (phase, from) = event_phase(call)?
+            if !is_phase(phase) { return [] }
+            skips(call, from, phase, site)?
+        },
+        (.Controller, .ResetCallbacks) | (.Model, .ResetCallbacks) => {
+            refuse_dynamic(call)?
+            if call.args.len() != 1 { fail Opaque { src: "no single event" } }
+            [.Reset { event: event_name(call.args[0])?, site: site.clone() }]
+        },
+        (.Controller, .Macro) => if macros { controller_macro(call, site)? } else { [] },
+        (.Model, .Macro) => if macros { model_macro(call, site)? } else { [] },
+        _ => [],
+    }
+}
+
+/// Reads `set_callback :save, :before, ...` as `before_save` and where its callbacks start.
+priv fn event_phase(call: callbacks.ruby.Call) -> (str, u64) fails { Opaque } {
+    if call.args.is_empty() { fail Opaque { src: "no event" } }
+    let name = event_name(call.args[0])?
+    // The one event whose name already says when it runs.
+    let at_commit = name == "before_commit"
+    if call.args.len() > 1 && call.args[1].value is .Name(when) {
+        if when == "before" || when == "after" || when == "around" {
+            return (if at_commit && when == "before" { name.clone() } else { "${when}_$name" }, 2)
+        }
+    }
+    (if at_commit { name.clone() } else { "before_$name" }, 1)
+}
+
+/// Rails' event name as phases here spell it.
+priv fn event_name(a: callbacks.ruby.Arg) -> str fails { Opaque } {
+    if a.value is .Name(text) { return if text == "process_action" { "action" } else { text.clone() } }
+    fail Opaque { src: a.src.clone() }
+}
+
+/// The event a phase belongs to: `save` for `around_save`.
+pub fn event_of(phase: str) -> str {
+    if phase == "before_commit" { return phase.clone() }
+    let at = phase.find("_") ?? return phase.clone()
+    phase[at + 1..].clone()
+}
+
+priv fn refuse_dynamic(call: callbacks.ruby.Call) fails { Opaque } {
+    if !call.dynamic.is_empty() { fail Opaque { src: call.dynamic.clone() } }
+}
+
+priv fn adds(
+    call: callbacks.ruby.Call, from: u64, phase: str, on: Vec<str>, front: bool, raw: bool, site: Site,
+) -> Vec<Directive> fails { Opaque } {
+    refuse_dynamic(call)?
+    let limits = Limits.read(call.opts)?
+    if !on.is_empty() {
+        limits.on = on.clone()
+        let src = if on.len() == 1 { ":${on[0]}" } else { "[:${std.text.join(on, ", :")}]" }
+        limits.conditions.push(Condition { key: "on", src: move src, plain: std.text.join(on, ",") })
+    }
+    let out: Vec<Directive> = []
+    let to_front = front || limits.prepend
+    for f in filters(call, from, site)? {
+        let cb = limits.callback(phase, f.name, .Explicit, site)
+        cb.named = f.named
+        out.push(.Add { cb: move cb, front: to_front, raw })
+    }
+    out
+}
+
+priv fn skips(call: callbacks.ruby.Call, from: u64, phase: str, site: Site) -> Vec<Directive> fails { Opaque } {
+    refuse_dynamic(call)?
+    let limits = Limits.read(call.opts)?
+    let out: Vec<Directive> = []
+    for f in filters(call, from, site)? {
+        out.push(.Skip { phase: phase.clone(), name: f.name.clone(), site: site.clone(), limits: limits.clone() })
+    }
+    out
+}
+
+// ---- Rails macros ----
+
+priv fn controller_macro(call: callbacks.ruby.Call, site: Site) -> Vec<Directive> fails { Opaque } {
+    refuse_dynamic(call)?
+    let limits = Limits.read(call.opts)?
+    let name = match call.name {
+        "protect_from_forgery" | "skip_forgery_protection" => "verify_authenticity_token",
+        "http_basic_authenticate_with" => "<http_basic_auth>",
+        "rate_limit" => "<rate_limit>",
+        "allow_browser" => "<allow_browser>",
+        _ => return [],
+    }
+    if call.name == "skip_forgery_protection" {
+        return [.Skip { phase: "before_action", name: move name, site: site.clone(), limits: move limits }]
+    }
+    let front = limits.prepend
+    let cb = limits.callback("before_action", name, .Macro, site)
+    cb.macro_src = call.name.clone()
+    // The others register an anonymous block, so each call adds another.
+    let forgery = call.name == "protect_from_forgery"
+    cb.named = forgery
+    let out: Vec<Directive> = [.Add { cb: move cb, front, raw: false }]
+    // Rails passes none of the options on to this second check.
+    if forgery { model_callback(mut out, call, "", ["after_action"], "verify_same_origin_request", true, site) }
+    out
+}
+
+priv fn option(call: callbacks.ruby.Call, key: str) -> Option<view callbacks.ruby.Arg> {
+    for i in 0..call.opts.len() {
+        if call.opts[i].key == key { return .Some(call.opts[i].arg) }
+    }
+    .None
+}
+
+/// Whether option `key` is given with anything but `false` or `nil`.
+priv fn enabled(call: callbacks.ruby.Call, key: str) -> bool {
+    if option(call, key) is .Some(a) { return !(a.value is .False) }
+    false
+}
+
+priv fn model_macro(call: callbacks.ruby.Call, site: Site) -> Vec<Directive> fails { Opaque } {
+    let out: Vec<Directive> = []
+    let subjects: Vec<str> = []
+    for a in call.args {
+        if a.value is .Name(text) { subjects.push(text.clone()) }
+    }
+    if callbacks.ruby.is_association(call.name) {
+        // Only an option can add a callback. A splat might carry one.
+        refuse_dynamic(call)?
+        for key in ["dependent", "touch", "counter_cache", "autosave"] {
+            if !enabled(call, key) { continue }
+            if subjects.is_empty() { fail Opaque { src: "an unknown association name" } }
+            if key == "dependent" && option(call, key) is .Some(a) && !(a.value is .Name(_)) {
+                fail Opaque { src: "dependent: ${a.src}" }
+            }
+        }
+        if subjects.is_empty() { return [] }
+        let name = subjects[0].clone()
+        let belongs = call.name == "belongs_to"
+        if option(call, "dependent") is .Some(d) && d.value is .Name(how) {
+            // Rails ignores the option on `has_one ..., through:`.
+            if call.name != "has_one" || !enabled(call, "through") {
+                let phase = if belongs { "after_destroy" } else { "before_destroy" }
+                model_callback(mut out, call, "dependent", [phase], "$how :$name", false, site)
+            }
+            if how == "destroy_async" {
+                model_callback(mut out, call, "dependent", ["after_commit"], DESTROY_JOBS, false, site)
+            }
+        }
+        save_hook(mut out, call, name, belongs, site)
+        if belongs && enabled(call, "counter_cache") {
+            model_callback(mut out, call, "counter_cache", ["after_update"], "counter_cache :$name", false, site)
+        }
+        if (belongs || call.name == "has_one") && enabled(call, "touch") {
+            // Updating a counter also touches the parent, so only `after_update` is left to do.
+            let counted = belongs && enabled(call, "counter_cache")
+            let phases: Vec<str> = if counted { ["after_update", "after_touch"] } else { ["after_create", "after_update", "after_destroy", "after_touch"] }
+            model_callback(mut out, call, "touch", phases, "touch :$name", false, site)
+        }
+        return out
+    }
+    refuse_dynamic(call)?
+    match call.name {
+        "normalizes" => for s in subjects {
+            model_callback(mut out, call, "", ["before_validation"], "normalize :$s", true, site)
+        },
+        "has_one_attached" | "has_many_attached" => for s in subjects {
+            // Rails stores the file through an association with `dependent: :destroy`.
+            let association = if call.name == "has_one_attached" { "${s}_attachment" } else { "${s}_attachments" }
+            model_callback(mut out, call, "", ["before_destroy"], "destroy :$association", false, site)
+            save_hook(mut out, call, association, false, site)
+            model_callback(mut out, call, "", ["after_save"], "attach :$s", false, site)
+            let limits = blank_limits()
+            limits.on = ["create", "update"]
+            limits.conditions = [Condition { key: "on", src: "[:create, :update]", plain: "create,update" }]
+            let cb = limits.callback("after_commit", "attach :$s", .Macro, site)
+            cb.macro_src = call.name.clone()
+            cb.named = false
+            out.push(.Add { cb: move cb, front: false, raw: false })
+        },
+        "accepts_nested_attributes_for" => for s in subjects { out.push(.Nested { name: s.clone(), site: site.clone() }) },
+        _ => {},
+    }
+    out
+}
+
+/// The callback that enqueues the jobs of every `dependent: :destroy_async` association of a class.
+pub const DESTROY_JOBS: str = "enqueue_destroy_jobs"
+
+priv fn blank_limits() -> Limits { Limits { only: .None, except: .None, on: [], conditions: [], prepend: false } }
+
+/// Every association saves its new records from a callback. That is routine, so it stays hidden
+/// unless `autosave: true` or `accepts_nested_attributes_for` also saves changes to existing ones.
+priv fn save_hook(mut out: Vec<Directive>, call: callbacks.ruby.Call, name: str, belongs: bool, site: Site) {
+    let phases: Vec<str> = if belongs { ["before_save"] } else { ["after_create", "after_update"] }
+    for phase in phases {
+        let cb = blank_limits().callback(phase, "autosave :$name", .Macro, site)
+        cb.macro_src = "${call.name} :$name, autosave: true"
+        cb.hidden = !enabled(call, "autosave")
+        out.push(.Add { cb: move cb, front: false, raw: false })
+    }
+}
+
+/// Registers `name` in each of `phases`. `key` is the option that asked for it, if any. `named`
+/// says whether Rails uses a method name, which a second registration replaces, or a block.
+priv fn model_callback(
+    mut out: Vec<Directive>, call: callbacks.ruby.Call, key: str, phases: Vec<str>, name: str, named: bool, site: Site,
+) {
+    let src = call.name.clone()
+    if option(call, key) is .Some(a) { src = "${call.name} ${call.args[0].src}, $key: ${a.src}" }
+    let limits = blank_limits()
+    for phase in phases {
+        let cb = limits.callback(phase, name, .Macro, site)
+        cb.macro_src = src.clone()
+        cb.named = named
+        if key == "touch" && (phase == "after_create" || phase == "after_update") {
+            cb.conditions.push(Condition { key: "if", src: ":saved_changes?", plain: "saved_changes?" })
+        }
+        out.push(.Add { cb: move cb, front: false, raw: false })
+    }
+}

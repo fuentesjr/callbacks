@@ -1,0 +1,404 @@
+/// Runs the whole command over an in-memory Rails app and checks what it prints, warns and returns.
+namespace callbacks
+
+priv struct Recorded { out: str, notes: Vec<str> }
+
+priv service Recorder {
+    fn taken() -> Recorded
+}
+
+/// Captures both effects as values, so tests never parse a stream.
+priv layer Recorder.Memory: Recorder, Diagnostics, Output {
+    let state: std.sync.Shared<std.sync.Mutex<Recorded>> =
+        std.sync.Shared.new_mutex<Recorded>(Recorded { out: "", notes: [] })
+    fn emit(line: str) { state.with_mutex { mut r => r.notes.push(line.clone()) } }
+    fn write(text: str) fails { std.sys.IoError } { state.with_mutex { mut r => r.out.push(text) } }
+    fn taken() -> Recorded { state.with_mutex { mut r => std.mem.replace(mut r, Recorded { out: "", notes: [] }) } }
+}
+
+priv struct Ran { code: u8, out: str, notes: Vec<str> }
+
+/// Runs `callbacks --root /app ARGS` over `files`, each given as path and contents.
+priv fn call(files: Vec<(str, str)>, args: str, stdin: str) -> Ran fails { cli.Usage, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, Recorder.Memory } {
+        std.sys.Fs.make_dir_all("/app/app/controllers")?
+        std.sys.Fs.make_dir_all("/app/app/models")?
+        for f in files {
+            let path = "/app/${f.0}"
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/app")?
+            std.sys.write_text(path, f.1)?
+        }
+        std.sys.Stdio.Capture.feed_text(stdin)
+        let argv: Vec<str> = ["--root", "/app"]
+        for a in args.split(" ") {
+            if !a.is_empty() { argv.push(a.clone()) }
+        }
+        let code = run(cli.parse_versioned<Options>("callbacks", VERSION, argv)?)?
+        let Recorded { out, notes } = Recorder.taken()
+        Ran { code, out: move out, notes: move notes }
+    }
+}
+
+/// The callbacks that run for one controller action or lifecycle, joined by spaces.
+priv fn names(files: Vec<(str, str)>, args: str) -> str fails { cli.Usage, std.sys.IoError } {
+    let ran = call(files, "$args --format plain", "")?
+    let found = [line.split("\t")[4].clone() for line in ran.out.lines()]
+    std.text.join(found, " ")
+}
+
+priv fn controller(body: str) -> Vec<(str, str)> {
+    [("app/controllers/posts_controller.rb", "class PostsController < ActionController::Base\n$body\ndef show; end\ndef edit; end\nend\n")]
+}
+
+priv fn model(body: str) -> Vec<(str, str)> {
+    [("app/models/post.rb", "class Post < ActiveRecord::Base\n$body\nend\n")]
+}
+
+/// The app in the specification's output examples.
+priv fn shop() -> Vec<(str, str)> {
+    [
+        ("config/application.rb", "class A\n config.load_defaults 7.1\nend\n"),
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  protect_from_forgery\n\n  before_action :authenticate_user!\nend\n"),
+        ("app/controllers/admin/base_controller.rb", "module Admin\n  class BaseController < ApplicationController\n    skip_forgery_protection\n\n\n\n    before_action :require_admin!\n  end\nend\n"),
+        ("app/controllers/concerns/tenant_scoping.rb", "module TenantScoping\n  extend ActiveSupport::Concern\n\n\n  included do\n    before_action :set_current_tenant\n  end\nend\n"),
+        ("app/controllers/admin/refunds_controller.rb", "class Admin::RefundsController < Admin::BaseController\n  include TenantScoping\n\n\n  before_action :load_invoice, only: [:create]\n  before_action :audit_high_value, if: :high_value?\n\n\n  after_action :log_refund_audit\n  def create; end\nend\n"),
+        ("app/models/billing_syncable.rb", "module BillingSyncable\n  extend ActiveSupport::Concern\n  included do\n    after_commit :enqueue_billing_sync, on: [:create, :update]\n  end\nend\n"),
+        ("app/models/invoice.rb", "class Invoice < ActiveRecord::Base\n  include BillingSyncable\n  belongs_to :account, touch: true\n  normalizes :currency, with: -> { _1.upcase }\n  before_validation :set_default_due_date, on: :create\n  before_save :recalculate_totals\nend\n"),
+    ]
+}
+
+test "tree matches the specification, with macros in the phases Rails uses" {
+    let action = call(shop(), "Admin::RefundsController#create", "")?
+    assert action.code == 0
+    assert action.out == """
+        Admin::RefundsController#create
+        before_action
+          1. authenticate_user!                 (ApplicationController:4)
+          2. require_admin!                     (Admin::BaseController:7)
+          3. set_current_tenant                 (TenantScoping:6)
+          4. load_invoice                       (Admin::RefundsController:5, only: [:create])
+          5. audit_high_value                   (Admin::RefundsController:6, if: :high_value?)
+          x  verify_authenticity_token          [SKIPPED in Admin::BaseController:3]
+        after_action
+          6. log_refund_audit                   (Admin::RefundsController:9)
+          7. [macro] verify_same_origin_request (ApplicationController:2, protect_from_forgery)
+
+        """
+    let invoice = call(shop(), "Invoice --on update", "")?
+    assert invoice.out == """
+        Invoice (update)
+        before_validation
+          1. [macro] normalize :currency (Invoice:4, normalizes)
+          -  set_default_due_date        (Invoice:5, on: :create -> inactive)
+        before_save
+          2. recalculate_totals          (Invoice:6)
+        after_update
+          3. [macro] touch :account      (Invoice:3, belongs_to :account, touch: true, if: :saved_changes?)
+        after_commit (order: defined)
+          4. enqueue_billing_sync        (BillingSyncable:4, on: [:create, :update])
+
+        """
+}
+
+test "summary, plain and json carry the same chain" {
+    let summary = call(shop(), "Admin::RefundsController#create Invoice --on update --format summary", "")?
+    assert summary.out == """
+        Admin::RefundsController#create  before: authenticate_user!, require_admin!, set_current_tenant, load_invoice, audit_high_value?  after: log_refund_audit, verify_same_origin_request
+        Invoice (update)                 before_validation: normalize(:currency) | before_save: recalculate_totals | after_update: touch(:account)? | after_commit: enqueue_billing_sync
+
+        """
+    let plain = call(shop(), "Admin::RefundsController#create --phase after_action --format plain", "")?
+    assert plain.out == "Admin::RefundsController#create\taction\tafter_action\t6\tlog_refund_audit\texplicit\tapp/controllers/admin/refunds_controller.rb:9\t-\nAdmin::RefundsController#create\taction\tafter_action\t7\tverify_same_origin_request\tmacro\tapp/controllers/application_controller.rb:2\t-\n"
+    let json = call(shop(), "Admin::RefundsController#create --format json", "")?
+    let chain = std.json.decode<JsonChain>(json.out)?
+    assert chain.ancestors == ["ApplicationController", "Admin::BaseController", "Admin::RefundsController"]
+    assert chain.concerns == ["TenantScoping"] && chain.external == ["ActionController::Base"]
+    assert chain.callbacks[3].name == "load_invoice" && chain.callbacks[3].order == .Some(4)
+    assert chain.callbacks[5].skipped && chain.callbacks[5].skipped_by == .Some("Admin::BaseController:3")
+}
+
+test "controller chains run in Rails order" {
+    let app = controller("before_action :a, :b\naround_action :r\nprepend_before_action :c, :d\nafter_action :x, :y\nprepend_after_action :z")
+    assert names(app, "PostsController#show")? == "d c a b r y x r z"
+    // Declaring a name again moves it and replaces its options.
+    let moved = controller("before_action :a, only: :show\nbefore_action :b\nbefore_action :a, only: :edit")
+    assert names(moved, "PostsController#show")? == "b"
+    assert names(moved, "PostsController#edit")? == "b a"
+    let back = controller("before_action :a\nbefore_action :b\nskip_before_action :a\nbefore_action :a")
+    assert names(back, "PostsController#show")? == "b a"
+}
+
+test "each option on a skip is its own reason to skip" {
+    let app = controller("before_action :auth\nskip_before_action :auth, only: :show, if: :token?")
+    assert names(app, "PostsController#show")? == ""
+    let edit = call(app, "PostsController#edit", "")?
+    assert edit.out.contains("[conditionally skipped in PostsController:3 if: :token?]")
+    assert call(app, "PostsController#edit --missing auth", "")?.code == 0
+    assert call(app, "PostsController#edit --missing auth --unconditional", "")?.code == 1
+}
+
+test "model chains run in Rails order" {
+    let app = model("after_save :a, :b\nbefore_save :c\naround_save :r\nbefore_save :d\nbefore_save :e, prepend: true\nafter_create_commit :x\nafter_commit :y")
+    assert names(app, "Post --on create")? == "e c r d r a b x y"
+    assert names(app, "Post --on create --commit-order reverse")? == "e c r d r a b y x"
+    assert names(app, "Post --on destroy")? == "y"
+    // Of the after callbacks, only the commit ones honor `prepend: true`.
+    let ahead = model("after_save :a\nafter_save :b, prepend: true\nafter_commit :x\nafter_commit :y, prepend: true")
+    assert names(ahead, "Post --on create")? == "a b y x"
+    // Both shorthands name the same after_commit callback, so the later one wins.
+    let clash = model("after_create_commit :x\nafter_update_commit :x")
+    assert names(clash, "Post --on create")? == "" && names(clash, "Post --on update")? == "x"
+}
+
+test "commit order follows the app's configuration" {
+    let body = "after_commit :x, :y"
+    for (defaults, want) in [("7.1", "x y"), ("7.0", "y x"), ("8.0", "x y")] {
+        let app = model(body)
+        app.push(("config/application.rb", "config.load_defaults $defaults\n"))
+        assert names(app, "Post --on create")? == want
+    }
+    let app = model(body)
+    app.push(("config/application.rb", "config.load_defaults 7.1\n"))
+    app.push(("config/initializers/a.rb", "# x.run_after_transaction_callbacks_in_order_defined = true\nx.run_after_transaction_callbacks_in_order_defined = false\n"))
+    assert names(app, "Post --on create")? == "y x"
+}
+
+test "a concern applies once, after its own dependencies" {
+    let app: Vec<(str, str)> = [
+        ("app/models/one.rb", "module One\n extend ActiveSupport::Concern\n included do\n before_save :one\n end\nend\n"),
+        ("app/models/two.rb", "module Two\n extend ActiveSupport::Concern\n included do\n before_save :two\n end\n include One\nend\n"),
+        ("app/models/post.rb", "class Post < ActiveRecord::Base\n before_save :first\n include Two\n include One\nend\n"),
+        ("app/models/memo.rb", "class Memo < Post\n include Two\n before_save :memo\nend\n"),
+    ]
+    assert names(app, "Memo --on update")? == "first one two memo"
+}
+
+test "code inside comments, strings, regexes and heredocs is ignored" {
+    let body = "# before_action :no\nX = <<~RUBY\n  before_action :no\n  end\nRUBY\nY = %q(before_action :no)\nZ = /before_action :no do/\n=begin\nbefore_action :no\n=end\nbefore_action :yes"
+    assert names(controller(body), "PostsController#show")? == "yes"
+}
+
+test "blocks, lambdas and classes get readable names" {
+    let body = "before_action do |c|\n c.x\nend\nbefore_action -> { x }, only: :show\nbefore_action Audit::Filter.new(1)\nbefore_action Audit::Filter"
+    let f = "app/controllers/posts_controller.rb"
+    assert names(controller(body), "PostsController#show")? == "<block@$f:2> <lambda@$f:5> Audit::Filter Audit::Filter"
+}
+
+test "actions are public methods, inherited ones included" {
+    let app: Vec<(str, str)> = [
+        ("app/controllers/base_controller.rb", "class BaseController < ActionController::Base\n def a; end\n def b; end\n def self.no; end\nend\n"),
+        ("app/controllers/x_controller.rb", "class XController < BaseController\n def c = head(:ok)\n private def d; end\n private\n def b; end\n def e; end\nend\n"),
+    ]
+    let got = ""
+    for line in call(app, "XController --format json", "")?.out.lines() {
+        got.push("${std.json.decode<JsonChain>(line)?.scope} ")
+    }
+    assert got == "a c "
+    assert call(app, "XController#b", "")?.code == 2
+}
+
+test "dynamic registrations are reported, never guessed" {
+    let bodies = [
+        "%w[a b].each { |n| before_action n }",
+        "before_action :a if Rails.env.production?",
+        "send(:before_action, :a)",
+        "class_eval { x }",
+        "before_action *FILTERS",
+        "before_action :a, only: ACTIONS",
+        "define_method(:zip) { }",
+        "def self.guard\n before_action :a\nend\nguard",
+    ]
+    for body in bodies {
+        let ran = call(controller(body), "PostsController#show --format plain --strict", "")?
+        assert ran.code == 1 && ran.notes.len() == 1
+        assert ran.out.contains("[UNRESOLVED: dynamic callback at app/controllers/posts_controller.rb:")
+    }
+}
+
+test "module hooks and patches from outside are reported" {
+    let hooks = [
+        ("include", "def self.included(base)\n base.skip_before_action :auth\nend"),
+        ("include", "def self.included(base) = base.skip_before_action(:auth)"),
+        ("include", "class << self\n def included(base)\n base.skip_before_action :auth\n end\nend"),
+        ("extend", "def self.extended(base)\n base.skip_before_action :auth\nend"),
+        ("if true\n extend Sneaky\nend\n#", "def self.extended(base)\n base.skip_before_action :auth\nend"),
+        ("include", "def self.wire(k)\n k.skip_before_action :auth\nend\ndef self.included(base)\n Sneaky.wire(base)\nend"),
+        ("include", "class << self\n include Wrap\nend\nmodule Wrap\n def included(base)\n base.skip_before_action :auth\n end\nend"),
+        ("if true\n extend ActiveSupport::Concern, Sneaky\nend\n#", "def self.extended(base)\n base.skip_before_action :auth\nend"),
+        ("Sneaky::Sub.wire(self)\n#", "class Base\n def self.wire(k)\n Far.wire(k)\n end\nend\nclass Sub < Base; end\nmodule Far\n extend self\n def wire(k)\n k.include Skips\n end\nend"),
+        ("Sneaky.wire(self)\n#", "def self.wire(k)\n k.skip_before_action :auth\nend"),
+        ("include", "class << self\n define_method(:included) { |base| base.skip_before_action :auth }\nend"),
+    ]
+    for (how, hook) in hooks {
+        let app = controller("before_action :auth\n$how Sneaky")
+        app.push(("app/controllers/concerns/sneaky.rb", "module Sneaky\n$hook\nend\n"))
+        assert call(app, "PostsController#show --strict", "")?.code == 1
+    }
+    let patched = controller("before_action :auth")
+    patched.push(("app/controllers/z.rb", "PostsController.skip_before_action :auth\n"))
+    assert call(patched, "PostsController#show --strict", "")?.code == 1
+    let order = model("before_save :a\nbefore_save :b, prepend: FIRST")
+    assert call(order, "Post --on create --strict", "")?.code == 1
+}
+
+test "a concern's inherited hook is reported for subclasses only" {
+    let app = controller("before_action :auth\ninclude Heir")
+    app.push(("app/controllers/concerns/heir.rb", "module Heir\n extend ActiveSupport::Concern\n class_methods do\n def inherited(sub)\n super\n sub.skip_before_action :auth\n end\n end\nend\n"))
+    app.push(("app/controllers/child_controller.rb", "class ChildController < PostsController\nend\n"))
+    assert call(app, "PostsController#show --strict", "")?.code == 0
+    assert call(app, "ChildController#show --strict", "")?.code == 1
+}
+
+test "singleton_class.include extends the class" {
+    let app = controller("before_action :auth\nsingleton_class.include Heir")
+    app.push(("app/controllers/concerns/heir.rb", "module Heir\n def inherited(sub)\n super\n sub.skip_before_action :auth\n end\nend\n"))
+    app.push(("app/controllers/child_controller.rb", "class ChildController < PostsController\nend\n"))
+    assert call(app, "ChildController#show --strict", "")?.code == 1
+}
+
+test "helpers count only where a class can call them" {
+    let app = controller("layout :wide\nguard :x")
+    app.push(("lib/util.rb", "module Util\n def layout\n send(name)\n end\nend\nclass Other\n def self.guard(x)\n before_action x\n end\nend\nmodule Unused\n extend ActiveSupport::Concern\n class_methods do\n def layout(x)\n before_action x\n end\n end\nend\n"))
+    assert call(app, "PostsController#show --strict", "")?.code == 0
+    app.push(("lib/wide.rb", "ActionController::Base.extend Util\n"))
+    assert call(app, "PostsController#show --strict", "")?.code == 1
+}
+
+test "methods defined in blocks or behind conditions are reported" {
+    for body in ["tap do\n def hidden; end\nend", "alias_method :hidden, :show if FLAG", "ACTS = [:hidden]\npublic *ACTS", "private\nif FLAG\n public\n def hidden; end\nend\npublic", "private\ndef hidden; end\nif FLAG\n public :hidden\nend\npublic"] {
+        let ran = call(controller(body), "PostsController --strict --format summary", "")?
+        assert ran.code == 1 && !ran.out.contains("#hidden")
+    }
+    let quiet = controller("Row = Struct.new(:a) do\n def total; end\nend\nhelper do\n def title; end\nend")
+    assert call(quiet, "PostsController --strict", "")?.code == 0
+}
+
+test "ordinary code raises no strict failures" {
+    let app = controller("before_action -> { Audit.log(self) }\nafter_action { Audit.log(self) }\nprivate(*delegate(:x, to: :y))\nprivate\nif FLAG\n def z(a)\n a&.public\n end\nend\npublic()")
+    app.push(("lib/audit.rb", "module Audit\n def self.log(r)\n r.title.prepend('x')\n r.send(name)\n end\nend\n"))
+    assert call(app, "PostsController --strict", "")?.code == 0
+    assert call(app, "PostsController#z", "")?.code == 2
+}
+
+test "extending a concern's ClassMethods makes its helpers callable" {
+    let app = controller("extend Guards::ClassMethods\nguard")
+    app.push(("lib/guards.rb", "module Guards\n extend ActiveSupport::Concern\n module ClassMethods\n def guard\n before_action :x\n end\n end\nend\n"))
+    assert call(app, "PostsController --strict", "")?.code == 1
+}
+
+test "odd hook parameters neither hang nor hide callbacks" {
+    let app = controller("include Odd")
+    app.push(("app/controllers/concerns/odd.rb", "module Odd\n extend ActiveSupport::Concern\n included do ||\n before_action :auth\n end\nend\n"))
+    assert names(app, "PostsController#show")? == "auth"
+    let broken = controller("include Odd")
+    broken.push(("app/controllers/concerns/odd.rb", "module Odd\n extend ActiveSupport::Concern\n included do |x\n before_action :auth\n end\nend\n"))
+    assert call(broken, "PostsController#show --strict", "")?.code == 1
+}
+
+test "constants and prepended concerns follow Ruby's ancestor order" {
+    let concern = "extend ActiveSupport::Concern\n included { before_action"
+    let app = controller("include Far")
+    app.push(("app/controllers/concerns/all.rb", "module Far\n module Auth\n $concern :far }\n end\nend\nmodule One\n $concern :one }\nend\nmodule Two\n $concern :two }\nend\nmodule Plain; end\nmodule Both\n extend ActiveSupport::Concern\n prepend One\n prepend Plain, Two\n included { before_action :both }\nend\n"))
+    app.push(("app/controllers/mid_controller.rb", "class MidController < PostsController\n module Auth\n $concern :near }\n end\nend\nclass LeafController < MidController\n include Auth\n include Both\nend\n"))
+    assert names(app, "LeafController#show")? == "near two one both"
+}
+
+test "reset_callbacks removes what came before it" {
+    let app = controller("before_action :auth\nreset_callbacks :process_action\nbefore_action :late")
+    assert call(app, "PostsController#show --missing auth", "")?.code == 1
+    assert call(app, "PostsController#show --missing late", "")?.code == 0
+}
+
+test "set_callback and skip_callback use Rails' own order" {
+    let app = model("after_save :a, :b\nset_callback :save, :after, :c\nset_callback :save, :before, :d\nbefore_save :e\nskip_callback :save, :before, :e")
+    let ran = call(app, "Post --on create --format summary", "")?
+    assert ran.out == "Post (create)  before_save: d | after_save: c, a, b\n"
+}
+
+test "prepend runs prepended blocks and puts methods in front" {
+    let app = controller("prepend Guard")
+    app.push(("app/controllers/concerns/guard.rb", "module Guard\n extend ActiveSupport::Concern\n included do\n before_action :no\n end\n prepended do\n before_action :yes\n end\n private def edit; end\nend\n"))
+    assert names(app, "PostsController#show")? == "yes"
+    assert call(app, "PostsController#edit", "")?.code == 2
+}
+
+test "aliases are actions and constants resolve through the superclass" {
+    let app = controller("before_action :auth\nskip_before_action :auth, only: :details\nmodule Extra\n extend ActiveSupport::Concern\n included do\n before_action :extra\n end\nend")
+    app.push(("app/controllers/child_controller.rb", "class ChildController < PostsController\n include Extra\n alias_method :details, :show\nend\n"))
+    assert names(app, "ChildController#details")?.ends_with("extra")
+    assert call(app, "ChildController --missing auth --format plain", "")?.out == "ChildController#details\n"
+}
+
+test "CRLF files and lowercase heredocs parse like any other" {
+    let body = "DOC = <<ruby\n before_action :no\nruby\nclassify <<EOF\n before_action :no\nEOF\nbefore_action :auth, only: %i[\n show\n]"
+    let app: Vec<(str, str)> = [("app/controllers/posts_controller.rb", controller(body)[0].1.replace("\n", "\r\n"))]
+    assert names(app, "PostsController#show")? == "auth"
+}
+
+test "association macros use the phases Rails does" {
+    let app = model("before_validation :first\nhas_many :items, dependent: :delete_all\nbelongs_to :blog, counter_cache: true, touch: true\nbelongs_to :owner, dependent: :destroy_async\nhas_one :cover, touch: true, autosave: true\nhas_one_attached :pic\nafter_create :own\naccepts_nested_attributes_for :items\nnormalizes :name, with: -> { _1 }")
+    // Nested attributes reuse the hook that `has_many` registered, and Rails normalizes before anything else.
+    assert names(app, "Post --on create")? == "normalize :name first autosave :items autosave :cover touch :cover own attach :pic enqueue_destroy_jobs attach :pic"
+    assert names(app, "Post --on update --phase after_update")? == "autosave :items counter_cache :blog touch :blog autosave :cover touch :cover"
+    assert names(app, "Post --on destroy --phase before_destroy --phase after_destroy")? == "delete_all :items destroy :pic_attachment destroy_async :owner touch :cover"
+    assert names(app, "Post --on create --no-macros")? == "first own"
+    let gem = call(model("accepts_nested_attributes_for :unknown"), "Post --on create --strict", "")?
+    assert gem.code == 1
+}
+
+test "has_one through ignores dependent, and jobs are enqueued once per class" {
+    let app = model("has_many :a, dependent: :destroy_async\nhas_many :b, dependent: :destroy_async\nhas_one :c, through: :a, dependent: :destroy")
+    app.push(("app/models/memo.rb", "class Memo < Post\nhas_many :d, dependent: :destroy_async\nend\n"))
+    assert names(app, "Post --on destroy")? == "destroy_async :a destroy_async :b enqueue_destroy_jobs"
+    assert names(app, "Memo --on destroy --phase after_commit")? == "enqueue_destroy_jobs enqueue_destroy_jobs"
+}
+
+test "missing audits actions one by one and models as a whole" {
+    let app = shop()
+    app.push(("app/controllers/webhooks_controller.rb", "class WebhooksController < ApplicationController\n skip_before_action :authenticate_user!, only: :create\n def create; end\n def show; end\nend\n"))
+    let audit = call(app, "--controllers --missing authenticate_user! --format plain", "")?
+    assert audit.code == 1 && audit.out == "WebhooksController#create\n"
+    let guarded = call(app, "Admin::RefundsController --missing :audit_high_value --unconditional --format plain", "")?
+    assert guarded.code == 1 && guarded.out == "Admin::RefundsController#create\n"
+    assert call(app, "Invoice --missing enqueue_billing_sync", "")?.code == 0
+    assert call(app, "Invoice --missing nope --format plain", "")?.out == "Invoice\n"
+}
+
+test "targets come from stdin, files and directories" {
+    let piped = call(shop(), "--format summary --on update", "app/models/invoice.rb\n\nAdmin::RefundsController#create\n")?
+    assert piped.code == 0 && piped.out.lines().len() == 2
+    assert call(shop(), "--format summary", "")?.out == ""
+    assert call(shop(), "app/models --on create --format summary", "")?.out.starts_with("Invoice (create)")
+    // Scanning ignores standard input.
+    assert call(shop(), "--models --grep ^enqueue_.*sync$ --on create --format summary", "Nope")?.out.lines().len() == 1
+    assert call(shop(), "--models --grep nothing", "")?.out == ""
+}
+
+test "strict accepts Rails itself but not other unknown code" {
+    assert call(shop(), "--all --strict", "")?.code == 0
+    let gem = call(controller("include Devise::Controllers::Helpers"), "PostsController --strict", "")?
+    assert gem.code == 1 && gem.notes[0].contains("[external: Devise::Controllers::Helpers]")
+}
+
+test "exit codes separate bad usage from unreadable files" {
+    assert call(shop(), "Nope", "")?.code == 2
+    assert call(shop(), "Invoice --phase before_lunch", "")?.code == 2
+    assert call(shop(), "Invoice --grep (", "")?.code == 2
+    assert call(shop(), "app/models/gone.rb", "")?.code == 2
+    let broken = model("def x")
+    assert call(broken, "Post", "")?.code == 3
+    assert call(broken, "app/models/post.rb", "")?.code == 3
+    // A broken file that no target needs is only a warning.
+    broken.push(("app/models/ok.rb", "class Ok < ActiveRecord::Base\nend\n"))
+    let ok = call(broken, "Ok", "")?
+    assert ok.code == 0 && ok.notes.len() == 1
+    broken.push(("app/models/child.rb", "class Child < Post\nend\n"))
+    assert call(broken, "Child", "")?.code == 3
+}
+
+test "reopened classes merge in path order with a note" {
+    let app = model("before_save :b")
+    app.push(("app/models/a_patch.rb", "class Post\n before_save :a\nend\n"))
+    assert names(app, "Post --on create")? == "a b"
+    assert call(app, "Post", "")?.notes[0].contains("defined in 2 files")
+}

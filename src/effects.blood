@@ -1,0 +1,20 @@
+/// The program's side effects besides reading files through `std.sys.Fs`.
+namespace callbacks
+
+/// Warnings, notes and errors for the person running the command.
+pub service Diagnostics {
+    fn emit(line: str)
+}
+
+pub layer Diagnostics.Stderr: Diagnostics needs { std.sys.Stdio } {
+    fn emit(line: str) { std.sys.Stdio.eprintln("callbacks: $line") }
+}
+
+/// Resolved chains, already rendered.
+pub service Output {
+    fn write(text: str) fails { std.sys.IoError }
+}
+
+pub layer Output.Stdout: Output needs { std.sys.Stdio } {
+    fn write(text: str) fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+}

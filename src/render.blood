@@ -1,0 +1,224 @@
+/// Pure renderers: one chain, or several, to text.
+namespace callbacks
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Format { Tree, Summary, Plain, Json }
+
+@derive(Copy)
+pub struct Style {
+    pub color: bool
+    pub show_skipped: bool
+    pub reverse_commits: bool
+}
+
+pub fn render(chains: Vec<Chain>, format: Format, style: Style) -> str {
+    match format {
+        .Tree => std.text.join([tree(c, style) for c in chains], "\n"),
+        .Summary => summary(chains),
+        .Plain => std.text.join([plain(c) for c in chains], ""),
+        .Json => std.text.join(["${std.json.encode(JsonChain.of(c))}\n" for c in chains], ""),
+    }
+}
+
+priv fn paint(text: str, code: str, style: Style) -> str {
+    if style.color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+/// Characters in `s`, which is its width in a terminal for the names Ruby code uses.
+priv fn width_of(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in std.num.min(width_of(text), width - 1)..width { out.push(" ") }
+    out
+}
+
+pub fn Chain.title(c: Chain) -> str {
+    if c.kind == TargetKind.Controller { c.target.clone() } else { "${c.target} (${c.scope})" }
+}
+
+// ---- tree ----
+
+priv fn tree(c: Chain, style: Style) -> str {
+    let out = "${paint(c.title(), "1", style)}\n"
+    let width: u64 = 27
+    for r in c.rows {
+        // One long block name should not push every other row off the screen.
+        if width_of(shown_name(r)) <= 40 { width = std.num.max(width, width_of(shown_name(r))) }
+    }
+    let label = ""
+    let empty = true
+    for r in c.rows {
+        if r.state == State.Skipped && !style.show_skipped { continue }
+        empty = false
+        if r.label != label {
+            label = r.label.clone()
+            let commit = label == "after_commit" || label == "after_rollback"
+            let order = if style.reverse_commits { "reverse" } else { "defined" }
+            let heading = if commit { "$label (order: $order)" } else { label.clone() }
+            out.push("${paint(heading, "36", style)}\n")
+        }
+        out.push(tree_row(r, width + 1, style))
+    }
+    if empty { out.push("  (no callbacks)\n") }
+    out
+}
+
+priv fn shown_name(r: Row) -> str {
+    if r.cb.origin == Origin.Macro && r.state != State.Skipped { "[macro] ${r.cb.name}" } else { r.cb.name.clone() }
+}
+
+priv fn tree_row(r: Row, width: u64, style: Style) -> str {
+    let name = pad(shown_name(r), width)
+    match r.state {
+        .Unresolved => paint("  ?  ${r.cb.name}", "33", style).concat("\n"),
+        .Skipped => paint("  x  $name[SKIPPED in ${r.cb.skipped_by}]", "2", style).concat("\n"),
+        .Inactive => paint("  -  $name(${details(r)} -> inactive)", "2", style).concat("\n"),
+        .Active => {
+            let number = "${r.order}."
+            let gap = if number.len() < 3 { "  " } else { " " }
+            let line = "$gap$number $name(${details(r)})"
+            for note in r.cb.maybe_skipped { line.push(" ${paint("[$note]", "33", style)}") }
+            "$line\n"
+        },
+    }
+}
+
+/// Where a callback comes from and what limits it.
+priv fn details(r: Row) -> str {
+    let parts: Vec<str> = [r.cb.site.short()]
+    if !r.cb.macro_src.is_empty() { parts.push(r.cb.macro_src.clone()) }
+    for c in r.cb.conditions { parts.push("${c.key}: ${c.src}") }
+    std.text.join(parts, ", ")
+}
+
+// ---- summary ----
+
+/// `touch :account` as `touch(:account)`, with `?` when a guard may stop it.
+priv fn compact_name(r: Row) -> str {
+    let name = r.cb.name.clone()
+    if r.cb.origin == Origin.Macro && name.contains(" :") { name = "${name.replace(" :", "(:")})" }
+    if r.is_guarded() { name.push("?") }
+    name
+}
+
+priv fn summary(chains: Vec<Chain>) -> str {
+    let width: u64 = 0
+    for c in chains { width = std.num.max(width, width_of(c.title())) }
+    let out = ""
+    for c in chains { out.push("${pad(c.title(), width + 1)} ${summary_phases(c)}\n") }
+    out
+}
+
+priv fn summary_phases(c: Chain) -> str {
+    let controller = c.kind == TargetKind.Controller
+    let parts: Vec<str> = []
+    let label = ""
+    for r in c.rows {
+        if r.state == State.Skipped || r.state == State.Inactive || r.label.ends_with("(exit)") { continue }
+        if r.label == label {
+            parts[parts.len() - 1].push(", ${compact_name(r)}")
+        } else {
+            label = r.label.clone()
+            let short = if controller { r.cb.phase.replace("_action", "") } else { r.cb.phase.clone() }
+            parts.push("$short: ${compact_name(r)}")
+        }
+    }
+    if parts.is_empty() { return "(no callbacks)" }
+    std.text.join(parts, if controller { "  " } else { " | " })
+}
+
+// ---- plain ----
+
+priv fn kind_name(o: Origin) -> str {
+    match o {
+        .Explicit => "explicit",
+        .Macro => "macro",
+        .Unresolved => "unresolved",
+    }
+}
+
+priv fn plain(c: Chain) -> str {
+    let scope = if c.kind == TargetKind.Controller { "action" } else { c.scope.clone() }
+    let out = ""
+    for r in c.rows {
+        if r.state == State.Skipped || r.state == State.Inactive { continue }
+        let limits = ["${l.key}:${l.plain}" for l in r.cb.conditions]
+        for note in r.cb.maybe_skipped { limits.push(note.clone()) }
+        let index = if r.order == 0 { "-" } else { "${r.order}" }
+        let conditions = if limits.is_empty() { "-" } else { std.text.join(limits, "; ") }
+        let origin = r.cb.site.long()
+        let kind = kind_name(r.cb.origin)
+        out.push("${c.target}\t$scope\t${r.label}\t$index\t${r.cb.name}\t$kind\t$origin\t$conditions\n")
+    }
+    out
+}
+
+// ---- json ----
+
+@derive(std.Json)
+pub struct JsonCallback {
+    pub phase: str
+    /// Position in the run, or null when the callback does not run here.
+    pub order: Option<u64>
+    pub name: str
+    pub source_kind: str
+    /// The macro call behind a `macro` callback.
+    pub r#macro: Option<str>
+    pub origin: str
+    pub file: str
+    pub line: u64
+    pub conditions: Vec<str>
+    /// False when `only:`, `except:` or `on:` rules the callback out here.
+    pub applies: bool
+    pub skipped: bool
+    pub skipped_by: Option<str>
+    pub conditional_skips: Vec<str>
+}
+
+@derive(std.Json)
+pub struct JsonChain {
+    pub target: str
+    pub kind: str
+    pub scope: str
+    pub file: str
+    pub ancestors: Vec<str>
+    pub concerns: Vec<str>
+    pub external: Vec<str>
+    pub callbacks: Vec<JsonCallback>
+    pub warnings: Vec<str>
+}
+
+priv fn some_text(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+pub fn JsonChain.of(c: Chain) -> JsonChain {
+    let all: Vec<JsonCallback> = []
+    for r in c.rows {
+        all.push(JsonCallback {
+            phase: r.label.clone(),
+            order: if r.order == 0 { .None } else { .Some(r.order) },
+            name: r.cb.name.clone(),
+            source_kind: kind_name(r.cb.origin),
+            r#macro: some_text(r.cb.macro_src),
+            origin: r.cb.site.owner.clone(),
+            file: r.cb.site.file.clone(),
+            line: r.cb.site.line,
+            conditions: ["${l.key}: ${l.src}" for l in r.cb.conditions],
+            applies: r.state != State.Inactive,
+            skipped: r.state == State.Skipped,
+            skipped_by: some_text(r.cb.skipped_by),
+            conditional_skips: r.cb.maybe_skipped.clone(),
+        })
+    }
+    JsonChain {
+        target: c.target.clone(), kind: if c.kind == TargetKind.Controller { "controller" } else { "model" },
+        scope: c.scope.clone(), file: c.file.clone(), ancestors: c.ancestors.clone(), concerns: c.concerns.clone(),
+        external: c.external.clone(), callbacks: move all, warnings: c.warnings.clone(),
+    }
+}

@@ -1,0 +1,272 @@
+/// Replays a class's chain edits for one action or lifecycle and lays the result out in
+/// execution order.
+namespace callbacks
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum CommitOrder { Auto, Defined, Reverse }
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Active,
+    /// Registered, but `only:`, `except:` or `on:` rules it out here.
+    Inactive,
+    Skipped,
+    Unresolved,
+}
+
+pub struct Row {
+    /// The phase as shown, such as `around_save (exit)`.
+    pub label: str
+    /// Position in the run, from 1. 0 for callbacks that do not run.
+    pub order: u64
+    pub state: State
+    pub cb: Callback
+}
+
+pub struct Chain {
+    pub target: str
+    pub kind: TargetKind
+    /// The action or lifecycle event.
+    pub scope: str
+    pub file: str
+    pub ancestors: Vec<str>
+    pub concerns: Vec<str>
+    pub external: Vec<str>
+    pub rows: Vec<Row>
+    pub warnings: Vec<str>
+}
+
+priv struct Phase { name: str, label: str }
+
+/// Phases that share one list, and whether that list runs last-registered first.
+priv struct Slot { phases: Vec<Phase>, reverse: bool }
+
+priv fn slot(name: str, reverse: bool) -> Slot {
+    Slot { phases: [Phase { name: name.clone(), label: name.clone() }], reverse }
+}
+
+/// Before and around callbacks share one chain, so they interleave in registration order.
+priv fn entering(event: str) -> Slot {
+    Slot {
+        phases: [
+            Phase { name: "before_$event", label: "before_$event" },
+            Phase { name: "around_$event", label: "around_$event (enter)" },
+        ],
+        reverse: false,
+    }
+}
+
+/// The same chain unwinds from its end once the event has happened.
+priv fn leaving(event: str) -> Slot {
+    Slot {
+        phases: [
+            Phase { name: "after_$event", label: "after_$event" },
+            Phase { name: "around_$event", label: "around_$event (exit)" },
+        ],
+        reverse: true,
+    }
+}
+
+/// The order Rails runs phases in.
+priv fn pipeline(kind: TargetKind, scope: str) -> Vec<Slot> {
+    if kind == TargetKind.Controller { return [entering("action"), leaving("action")] }
+    if scope == "initialize" || scope == "find" || scope == "touch" { return [slot("after_$scope", true)] }
+    let out: Vec<Slot> = []
+    let saves = scope == "create" || scope == "update"
+    if scope != "destroy" {
+        out.push(slot("before_validation", false))
+        out.push(slot("after_validation", true))
+        if scope == "validation" { return out }
+        out.push(entering("save"))
+    }
+    out.push(entering(scope))
+    out.push(leaving(scope))
+    if saves { out.push(leaving("save")) }
+    out.push(slot("before_commit", false))
+    out.push(slot("after_commit", true))
+    out.push(slot("after_rollback", true))
+    out
+}
+
+/// Whether `only:` and `except:` let a callback or skip apply to `action`.
+priv fn allows(only: Option<Vec<str>>, except: Option<Vec<str>>, action: str) -> bool {
+    if only is .Some(names) && !names.contains(action) { return false }
+    if except is .Some(names) && names.contains(action) { return false }
+    true
+}
+
+priv fn applies(cb: Callback, kind: TargetKind, scope: str) -> bool {
+    if kind == TargetKind.Controller { return allows(cb.only, cb.except, scope) }
+    // Validation alone does not say whether the record is new, so `on:` cannot rule it out.
+    let event = scope == "create" || scope == "update" || scope == "destroy"
+    !event || cb.on.is_empty() || cb.on.contains(scope)
+}
+
+priv fn guard_text(conditions: Vec<Condition>) -> str {
+    std.text.join(["${c.key}: ${c.src}" for c in conditions if c.is_guard()], ", ")
+}
+
+/// Whether a skip with these options always takes effect for `action`. Rails treats each option
+/// as a separate reason to skip, so with `only: :health, if: :token?` the callback never runs for
+/// `health`, and for every other action it is skipped whenever `token?` holds.
+priv fn skips_surely(l: Limits, action: str) -> bool {
+    if l.conditions.is_empty() { return true }
+    if l.only is .Some(names) && names.contains(action) { return true }
+    if l.except is .Some(names) && !names.contains(action) { return true }
+    false
+}
+
+/// Where `cb` joins the chain. After callbacks run from the end of the chain back to its start, so
+/// `after_save` and its siblings join at the start, which makes them run in the order written.
+/// `set_callback` does not, and neither does `after_commit` under the older commit order.
+priv fn position(list: Vec<Callback>, cb: Callback, kind: TargetKind, front: bool, raw: bool, reverse_commits: bool) -> u64 {
+    let commit = cb.phase == "after_commit" || cb.phase == "after_rollback"
+    let after = kind != TargetKind.Controller && cb.phase.starts_with("after_")
+    if raw || !after || (commit && reverse_commits) { return if front { 0 } else { list.len() } }
+    // Only the commit callbacks honor `prepend: true`; Rails overrides it on the others.
+    if !commit || !front { return 0 }
+    list.len()
+}
+
+/// Runs the edits for one scope, leaving registrations in chain order.
+priv fn replay(l: Lineage, scope: str, reverse_commits: bool) -> Vec<Callback> {
+    let list: Vec<Callback> = []
+    for d in l.directives {
+        match d {
+            .Add { cb, front, raw } => {
+                let found = Option<u64>.None
+                if cb.named {
+                    for i in 0..list.len() {
+                        if list[i].named && list[i].phase == cb.phase && list[i].name == cb.name { found = .Some(i) }
+                    }
+                }
+                if found is .Some(i) {
+                    let _ = list.remove(i) ?? continue
+                }
+                let at = position(list, cb, l.kind, front, raw, reverse_commits)
+                list.insert(at, cb.clone()) ?? ()
+            },
+            .Skip { phase, name, site, limits } => {
+                let guard = guard_text(limits.conditions)
+                let certain = skips_surely(limits, scope)
+                if !certain && guard.is_empty() { continue }
+                for i in 0..list.len() {
+                    if !list[i].named || list[i].phase != phase || list[i].name != name || !list[i].skipped_by.is_empty() { continue }
+                    if certain {
+                        list[i].skipped_by = site.short()
+                    } else {
+                        list[i].maybe_skipped.push("conditionally skipped in ${site.short()} $guard")
+                    }
+                }
+            },
+            .Reset { event, site } => for i in 0..list.len() {
+                if event_of(list[i].phase) == event && list[i].skipped_by.is_empty() { list[i].skipped_by = site.short() }
+            },
+            .Nested { .. } | .Unresolved { .. } => {},
+        }
+    }
+    list.retain { cb => !cb.hidden }
+    list
+}
+
+/// Builds the chain of `l` for one action or lifecycle event.
+pub fn resolve(l: Lineage, scope: str, reverse_commits: bool) -> Chain {
+    let list = replay(l, scope, reverse_commits)
+    let rows: Vec<Row> = []
+    let order: u64 = 0
+    for s in pipeline(l.kind, scope) {
+        let skipped: Vec<Row> = []
+        for k in 0..list.len() {
+            let i = if s.reverse { list.len() - 1 - k } else { k }
+            for phase in s.phases {
+                if list[i].phase != phase.name { continue }
+                let state = if !list[i].skipped_by.is_empty() {
+                    State.Skipped
+                } else if applies(list[i], l.kind, scope) {
+                    State.Active
+                } else {
+                    State.Inactive
+                }
+                // The enter half already shows an around callback that does not run.
+                if state != State.Active && phase.label.ends_with("(exit)") { continue }
+                let position: u64 = 0
+                if state == State.Active {
+                    order += 1
+                    position = order
+                }
+                let row = Row { label: phase.label.clone(), order: position, state, cb: list[i].clone() }
+                if state == State.Skipped { skipped.push(move row) } else { rows.push(move row) }
+            }
+        }
+        rows.append_move(move skipped)
+    }
+    for d in l.directives {
+        if d is .Unresolved { site, .. } {
+            let cb = Callback {
+                phase: "unresolved", name: "[UNRESOLVED: dynamic callback at ${site.long()}]", origin: .Unresolved,
+                site: site.clone(), macro_src: "", only: .None, except: .None, on: [], conditions: [], named: false,
+                skipped_by: "", maybe_skipped: [], hidden: false,
+            }
+            rows.push(Row { label: "unresolved", order: 0, state: .Unresolved, cb: move cb })
+        }
+    }
+    let target = if l.kind == TargetKind.Controller { "${l.name}#$scope" } else { l.name.clone() }
+    Chain {
+        target: move target, kind: l.kind, scope: scope.clone(), file: l.file.clone(), ancestors: l.ancestors.clone(),
+        concerns: l.concerns.clone(), external: l.external.clone(), rows: move rows, warnings: l.warnings.clone(),
+    }
+}
+
+/// Whether `r` might not run even though its scope applies.
+pub fn Row.is_guarded(r: Row) -> bool {
+    for c in r.cb.conditions {
+        if c.is_guard() { return true }
+    }
+    !r.cb.maybe_skipped.is_empty()
+}
+
+/// Whether callback `name` runs in this chain. `unconditional` also requires that nothing at
+/// run time can stop it.
+pub fn Chain.runs(c: Chain, name: str, unconditional: bool) -> bool {
+    for r in c.rows {
+        if r.state != State.Active || r.cb.name != name { continue }
+        let limited = r.is_guarded() || (c.scope == "validation" && !r.cb.on.is_empty())
+        if !unconditional || !limited { return true }
+    }
+    false
+}
+
+/// Drops rows outside `phases`. Unresolved rows stay, since they could belong to any phase.
+pub fn Chain.keep_phases(mut c: Chain, phases: Vec<str>) {
+    if phases.is_empty() { return }
+    c.rows.retain { r => r.state == State.Unresolved || phases.contains(r.cb.phase) }
+}
+
+/// Whether commits run in reverse after the configuration in `text`, given the answer so far.
+pub fn configured_reverse(text: str, current: bool) -> bool {
+    let toks = callbacks.ruby.lex(text) ?? return current
+    let reverse = current
+    for i in 0..toks.len() {
+        let name = callbacks.ruby.value(text, toks[i])
+        let assigned = i + 2 < toks.len() && callbacks.ruby.text(text, toks[i + 1]) == "="
+        if name == "run_after_transaction_callbacks_in_order_defined" && assigned {
+            match callbacks.ruby.text(text, toks[i + 2]) {
+                "true" => reverse = false,
+                "false" => reverse = true,
+                _ => {},
+            }
+        }
+        if name == "load_defaults" && toks[i].kind == callbacks.ruby.Kind.Ident && i + 1 < toks.len() {
+            let at = if callbacks.ruby.text(text, toks[i + 1]) == "(" { i + 2 } else { i + 1 }
+            if at < toks.len() && older_than_7_1(callbacks.ruby.value(text, toks[at])) is .Some(old) { reverse = old }
+        }
+    }
+    reverse
+}
+
+priv fn older_than_7_1(version: str) -> Option<bool> {
+    let parts = version.split(".")
+    let major = std.num.parse_u64(parts[0]) ?? return .None
+    let minor = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    .Some(major < 7 || (major == 7 && minor < 1))
+}

@@ -1,0 +1,366 @@
+/// Every class and module found under the load paths, and constant lookup over them.
+namespace callbacks
+
+pub struct Source {
+    /// Relative to the Rails root.
+    pub path: str
+    pub text: str
+}
+
+pub struct Definition {
+    pub file: str
+    pub decl: callbacks.ruby.Decl
+}
+
+pub struct BadFile {
+    pub path: str
+    pub why: str
+}
+
+pub struct Index {
+    pub defs: Vec<Definition>
+    /// Constant name to its definitions in `defs`, in path order.
+    pub by_name: Map<str, Vec<u64>>
+    /// Class-level methods that register callbacks, such as a concern's `require_login`, and what
+    /// they change. Complete after [[Index.finish]].
+    pub helpers: Map<str, callbacks.ruby.Affects>
+    priv methods: Vec<callbacks.ruby.Helper>
+    /// Last names of the modules that some code extends a class with.
+    priv extended: Set<str>
+    pub bad: Vec<BadFile>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetKind { Controller, Model, Other }
+
+pub fn Index.new() -> Index { Index { defs: [], by_name: Map.new(), helpers: Map.new(), methods: [], extended: Set.new(), bad: [] } }
+
+/// Adds one file. Call in path order: that is the order reopened classes merge in.
+pub fn Index.add(mut ix: Index, path: str, text: str) {
+    match move (try callbacks.ruby.parse(text)) {
+        .Err(e) => ix.bad.push(BadFile { path: path.clone(), why: "line ${e.line}: ${e.why}" }),
+        .Ok(ast) => {
+            let callbacks.ruby.Ast { decls, helpers, extended } = move ast
+            for name in move extended { let _ = ix.extended.insert(move name) }
+            ix.methods.append_move(move helpers)
+            for decl in move decls {
+                let at = ix.defs.len()
+                if !decl.patch { ix.link(decl.name, at) }
+                ix.defs.push(Definition { file: path.clone(), decl: move decl })
+            }
+        },
+    }
+}
+
+priv fn Index.link(mut ix: Index, name: str, id: u64) {
+    let ids = ix.by_name.lookup(name) ?? []
+    ids.push(id)
+    ix.by_name.insert(name.clone(), move ids)
+}
+
+/// Resolves what needs every file: which class each patch changes, and which methods call helpers.
+pub fn Index.finish(mut ix: Index) {
+    for id in 0..ix.defs.len() {
+        if !ix.defs[id].decl.patch { continue }
+        if ix.resolve(ix.defs[id].decl.name, ix.defs[id].decl.nesting, [], "") is .Some(name) { ix.link(name, id) }
+    }
+    // An instance method of a module that nothing extends cannot be called from a class body.
+    let extended = ix.extended.clone()
+    ix.methods.retain { m => m.reach != callbacks.ruby.Reach.Module || extended.contains(callbacks.ruby.last_name(m.owner)) }
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..ix.methods.len() {
+        let ids = by_name.lookup(ix.methods[i].name) ?? []
+        ids.push(i)
+        by_name.insert(ix.methods[i].name.clone(), move ids)
+    }
+    let growing = true
+    while growing {
+        growing = false
+        for i in 0..ix.methods.len() {
+            for callee in ix.methods[i].calls.clone() {
+                let parts = callee.split(".")
+                for k in by_name.lookup(parts[parts.len() - 1]) ?? [] {
+                    let found = ix.methods[k].affects ?? continue
+                    let reaches = if parts.len() == 2 {
+                        callbacks.ruby.last_name(ix.methods[k].owner) == parts[0]
+                    } else {
+                        ix.can_call(ix.methods[i], ix.methods[k])
+                    }
+                    if !outranks(found, ix.methods[i].affects) || !reaches { continue }
+                    ix.methods[i].affects = .Some(found)
+                    growing = true
+                }
+            }
+        }
+    }
+    for m in ix.methods {
+        if m.affects is .Some(a) { ix.note_helper(m.name, a) }
+    }
+}
+
+/// Changing the chain outranks the rest.
+priv fn outranks(a: callbacks.ruby.Affects, old: Option<callbacks.ruby.Affects>) -> bool {
+    old is .None || (a == callbacks.ruby.Affects.Chain && old != .Some(callbacks.ruby.Affects.Chain))
+}
+
+/// Whether a bare call in `from` could reach `to`. `def self.name` needs the same class or a subclass.
+priv fn Index.can_call(ix: Index, from: callbacks.ruby.Helper, to: callbacks.ruby.Helper) -> bool {
+    if is_hook_or_dsl(to.name) { return false }
+    if to.reach != callbacks.ruby.Reach.Singleton || to.owner.is_empty() { return true }
+    let current = from.owner.clone()
+    // The bound only stops an invalid superclass cycle.
+    for _ in 0..64u64 {
+        if current == to.owner { return true }
+        match ix.parent(current) {
+            .Local(next) => current = next.clone(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Ruby calls the hooks itself, and the DSL names mean Rails' own methods in a class body.
+priv fn is_hook_or_dsl(name: str) -> bool {
+    match name {
+        "included" | "prepended" | "extended" | "inherited" => true,
+        _ => callbacks.ruby.is_callback_dsl(name),
+    }
+}
+
+/// Records that calling `name` changes `a`.
+priv fn Index.note_helper(mut ix: Index, name: str, a: callbacks.ruby.Affects) {
+    if !is_hook_or_dsl(name) && outranks(a, ix.helpers.lookup(name)) { ix.helpers.insert(name.clone(), a) }
+}
+
+/// What calling `name` in the body of a class changes, given the classes and modules it is built
+/// from. `def self.name` reaches only the class it is written in and its subclasses, and a
+/// concern's class methods only the classes that include it. `incomplete` says `owners` may lack some.
+pub fn Index.helper(ix: Index, name: str, owners: Vec<str>, incomplete: bool) -> Option<callbacks.ruby.Affects> {
+    if !ix.helpers.contains(name) { return .None }
+    let out = Option<callbacks.ruby.Affects>.None
+    for m in ix.methods {
+        if m.name != name { continue }
+        let reachable = match m.reach {
+            .Singleton => m.owner.is_empty() || owners.contains(m.owner),
+            .ClassMethods => {
+                let concern = m.owner.replace("::ClassMethods", "")
+                incomplete || !ix.is_concern(concern) || owners.contains(concern) || owners.contains(m.owner)
+            },
+            .Module => true,
+        }
+        if reachable && m.affects is .Some(a) && outranks(a, out) { out = .Some(a) }
+    }
+    out
+}
+
+/// What `owner.name(self)` changes in the class that is handed over.
+pub fn Index.helper_on(ix: Index, owner: str, name: str) -> Option<callbacks.ruby.Affects> {
+    // Its own methods, those of its superclasses, and those of modules any of them is extended with.
+    let owners: Vec<str> = []
+    let current = owner.clone()
+    while !owners.contains(current) {
+        owners.push(current.clone())
+        for m in ix.mixins_of(current, true) { owners.append_move(ix.with_mixins(m)) }
+        if ix.parent(current) is .Local(next) { current = next.clone() }
+    }
+    let out = Option<callbacks.ruby.Affects>.None
+    for m in ix.methods {
+        if m.name == name && owners.contains(m.owner) && m.affects is .Some(a) && outranks(a, out) { out = .Some(a) }
+    }
+    out
+}
+
+/// The app's modules that `name` extends itself with, or else those it includes or prepends.
+pub fn Index.mixins_of(ix: Index, name: str, extended: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ix.definitions(name) {
+        let scopes = ix.defs[id].decl.nesting.clone()
+        scopes.push(ix.defs[id].decl.name.clone())
+        for s in ix.defs[id].decl.body {
+            if s.node is .Call(c) && callbacks.ruby.is_mixin(c.name) && (c.name == "extend") == extended {
+                for a in c.args {
+                    if a.value is .Const(path) && ix.resolve(path, scopes, [], "") is .Some(found) { out.push(found.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Module `name` and every module mixed into it, directly or not.
+pub fn Index.with_mixins(ix: Index, name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    let next: u64 = 0
+    while next < out.len() {
+        for m in ix.mixins_of(out[next], false) {
+            if !out.contains(m) { out.push(m.clone()) }
+        }
+        next += 1
+    }
+    out
+}
+
+/// Whether the app defines `name`, rather than only patching it.
+pub fn Index.defines(ix: Index, name: str) -> bool { ix.by_name.contains(name) }
+
+pub fn Index.definitions(ix: Index, name: str) -> Vec<u64> { ix.by_name.lookup(name) ?? [] }
+
+/// Looks `path` up the way Ruby does: in each enclosing scope from the innermost out, then in
+/// `ancestors` from the nearest, then at the top level. Skips `except`: in `module Admin; class Base < Base`, the parent is `::Base`,
+/// because `Admin::Base` does not exist until that line has run.
+pub fn Index.resolve(ix: Index, path: str, scopes: Vec<str>, ancestors: Vec<str>, except: str) -> Option<str> {
+    if path.starts_with("::") {
+        let name = path[2..].clone()
+        return if ix.defines(name) && name != except { .Some(name) } else { .None }
+    }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        let name = "${scopes[i]}::$path"
+        if ix.defines(name) && name != except { return .Some(name) }
+    }
+    for a in ancestors {
+        let name = "$a::$path"
+        if ix.defines(name) { return .Some(name) }
+    }
+    if ix.defines(path) && path != except { .Some(path.clone()) } else { .None }
+}
+
+/// Where a class's inheritance goes next.
+pub enum Parent {
+    None,
+    Local { name: str }
+    External { name: str }
+    Dynamic { src: str }
+}
+
+pub fn Index.parent(ix: Index, name: str) -> Parent {
+    for id in ix.definitions(name) {
+        match ix.defs[id].decl.superclass {
+            .None => {},
+            .Dynamic(src) => return .Dynamic(src.clone()),
+            .Const(path) => return match ix.resolve(path, ix.defs[id].decl.nesting, [], name) {
+                .Some(found) => .Local(found.clone()),
+                .None => .External(if path.starts_with("::") { path[2..].clone() } else { path.clone() }),
+            },
+        }
+    }
+    .None
+}
+
+pub fn Index.kind(ix: Index, name: str) -> TargetKind {
+    let named = name.ends_with("Controller")
+    let current = name.clone()
+    // A superclass cycle is invalid Ruby; the bound only stops it from looping here.
+    for _ in 0..64u64 {
+        match ix.parent(current) {
+            .Local(next) => current = next.clone(),
+            .External(base) => {
+                if base == "ActiveRecord::Base" { return .Model }
+                if named || base.starts_with("ActionController::") || base.ends_with("Controller") { return .Controller }
+                return if ix.in_models(name) && !is_plain_ruby(base) { .Model } else { .Other }
+            },
+            .Dynamic(src) if ix.in_models(name) && !is_value_class(src) => return .Model,
+            .None | .Dynamic { .. } => {
+                if named { return .Controller }
+                return if ix.has_callbacks(current) { .Model } else { .Other }
+            },
+        }
+    }
+    .Other
+}
+
+priv fn Index.in_models(ix: Index, name: str) -> bool {
+    for id in ix.definitions(name) {
+        if ix.defs[id].file.contains("app/models/") { return true }
+    }
+    false
+}
+
+priv fn Index.has_callbacks(ix: Index, name: str) -> bool {
+    for id in ix.definitions(name) {
+        for s in ix.defs[id].decl.body {
+            if s.node is .Call(c) && callbacks.ruby.is_callback_dsl(c.name) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the class says it has no table of its own, so it never runs a lifecycle.
+pub fn Index.is_abstract(ix: Index, name: str) -> bool {
+    for id in ix.definitions(name) {
+        for s in ix.defs[id].decl.body {
+            if s.node is .Call(c) {
+                if c.name == "primary_abstract_class" { return true }
+                if c.name == "abstract_class" && !c.args.is_empty() && c.args[0].src.ends_with("true") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a computed superclass is a plain value class, which has no callbacks to miss.
+pub fn is_value_class(src: str) -> bool { src.starts_with("Struct.new") || src.starts_with("Data.define") }
+
+/// Whether module `name` extends `ActiveSupport::Concern`.
+pub fn Index.is_concern(ix: Index, name: str) -> bool {
+    for id in ix.definitions(name) {
+        for s in ix.defs[id].decl.body {
+            if s.node is .Call(c) && c.name == "extend" {
+                for a in c.args {
+                    if a.src.ends_with("ActiveSupport::Concern") { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_plain_ruby(name: str) -> bool {
+    if name.ends_with("Error") || name.ends_with("Exception") { return true }
+    match name {
+        "Object" | "BasicObject" | "Struct" | "Data" | "Hash" | "Array" | "String" | "Module" => true,
+        "SimpleDelegator" | "Delegator" | "Set" => true,
+        _ => false,
+    }
+}
+
+/// Constants that ship with Rails or Ruby. They are external to the app but well known, so they
+/// are recorded without a warning.
+pub fn is_framework(name: str) -> bool {
+    let root = name.split("::")[0].clone()
+    match root {
+        "ActionController" | "AbstractController" | "ActionView" | "ActionDispatch" | "ActionText" => true,
+        "ActiveRecord" | "ActiveModel" | "ActiveSupport" | "ActiveStorage" | "ActiveJob" => true,
+        "Comparable" | "Enumerable" | "Kernel" | "Singleton" | "Forwardable" | "ERB" => true,
+        _ => is_plain_ruby(name),
+    }
+}
+
+/// The path Zeitwerk expects a constant in: `Admin::APIKey` is `admin/api_key.rb`.
+pub fn constant_path(name: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(name.replace("::", "/"))
+    for i in 0..b.len() {
+        let c = b[i]
+        let upper = c >= 'A' && c <= 'Z'
+        if upper && i > 0 && b[i - 1] != '/' {
+            let prev_upper = b[i - 1] >= 'A' && b[i - 1] <= 'Z'
+            let next_lower = i + 1 < b.len() && b[i + 1] >= 'a' && b[i + 1] <= 'z'
+            if !prev_upper || next_lower { out.push("_") }
+        }
+        out.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(b[i..i + 1])))
+    }
+    "$out.rb"
+}
+
+/// The unreadable file that should define `name`, if there is one.
+pub fn Index.bad_file_for(ix: Index, name: str) -> Option<BadFile> {
+    let want = constant_path(name)
+    for b in ix.bad {
+        if b.path.ends_with("/$want") || b.path == want {
+            return .Some(BadFile { path: b.path.clone(), why: b.why.clone() })
+        }
+    }
+    .None
+}

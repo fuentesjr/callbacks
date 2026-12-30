@@ -1,0 +1,966 @@
+/// Reads the class structure of a Ruby file: declarations, visibility, method names and
+/// class-body calls. Method bodies are skipped, except to learn which class-level helpers
+/// register callbacks.
+namespace callbacks.ruby
+
+@derive(Copy, Eq)
+pub enum Visibility { Public, Protected, Private }
+
+@derive(Eq)
+pub enum Value {
+    /// `:name` or `"name"`.
+    Name { text: str }
+    /// `[:a, "b"]`, `%i[a b]`, `%w[a b]`.
+    Names { all: Vec<str> }
+    True,
+    /// `false` or `nil`.
+    False,
+    /// `AuditFilter`.
+    Const { path: str }
+    /// `AuditFilter.new(...)`.
+    Instance { path: str }
+    /// `-> { }`, `lambda { }`, `proc { }`.
+    Lambda,
+    /// Anything whose value is not visible in the source.
+    Other,
+}
+
+pub struct Arg {
+    pub value: Value
+    /// The argument as written, on one line.
+    pub src: str
+}
+
+pub struct Opt {
+    pub key: str
+    pub arg: Arg
+}
+
+pub struct Call {
+    pub name: str
+    pub args: Vec<Arg>
+    pub opts: Vec<Opt>
+    pub block: bool
+    /// Why the call cannot be read statically, or `""`.
+    pub dynamic: str
+}
+
+pub enum Node {
+    Call { call: Call }
+    Method { name: str, vis: Visibility }
+    /// `private :a, :b`.
+    SetVisibility { names: Vec<str>, vis: Visibility }
+    /// `included do ... end` or `prepended do ... end`.
+    Hook { prepended: bool, body: Vec<Stmt> }
+    /// `alias name old` or `alias_method :name, :old`.
+    Alias { name: str, old: str }
+    /// Code whose effect only running it would reveal. `hook` is empty, or the Ruby hook that runs
+    /// it: `included`, `prepended`, `extended` or `inherited`. A module's `inherited` that only
+    /// runs for classes extended with the module is `ClassMethods.inherited`.
+    Dynamic { why: str, affects: Affects, hook: str }
+    /// A Ruby hook that shows no change itself but calls methods that might make one.
+    HookCalls { hook: str, calls: Vec<str> }
+    /// `Guard.install(self)` in a class body, which hands the class to a method of `path`.
+    HelperCall { path: str, name: str }
+}
+
+/// What a [[Node.Dynamic]] statement might change.
+@derive(Copy, Eq)
+pub enum Affects {
+    Chain,
+    /// Only callbacks that a Rails macro would add.
+    Macros,
+    /// Only which actions a controller has.
+    Actions,
+}
+
+pub struct Stmt {
+    pub line: u64
+    pub node: Node
+}
+
+pub enum Superclass {
+    None,
+    Const { path: str }
+    Dynamic { src: str }
+}
+
+/// One `class` or `module` body. A reopened constant has several.
+pub struct Decl {
+    pub name: str
+    pub is_module: bool
+    pub superclass: Superclass
+    /// Enclosing constants, outermost first, for constant lookup.
+    pub nesting: Vec<str>
+    pub line: u64
+    pub body: Vec<Stmt>
+    /// Has no superclass or statements and only encloses other declarations.
+    pub namespace_only: bool
+    /// Written as `Name.class_eval` or similar, which does not define `Name`.
+    pub patch: bool
+}
+
+pub struct Ast {
+    pub decls: Vec<Decl>
+    pub helpers: Vec<Helper>
+    /// Last name of each module that some code extends a class or object with.
+    pub extended: Vec<str>
+}
+
+/// How a class body can come to call a method.
+@derive(Copy, Eq)
+pub enum Reach {
+    /// `def self.name`: only its owner and subclasses.
+    Singleton,
+    /// Written in `class_methods do` or a `ClassMethods` module, which Rails extends classes with.
+    ClassMethods,
+    /// An instance method of a module, which needs an `extend`.
+    Module,
+}
+
+/// A method that a class body could call, such as a concern's `require_login`.
+pub struct Helper {
+    pub name: str
+    /// The class or module it is written in, or `""`.
+    pub owner: str
+    pub reach: Reach
+    /// What calling it changes, if its own body shows that.
+    pub affects: Option<Affects>
+    /// The methods it calls, which may be helpers themselves: `name`, or `Guard.name` on a constant.
+    pub calls: Vec<str>
+}
+
+priv struct Parser {
+    src: str
+    toks: Vec<Token>
+    /// For each token that opens a block or bracket, the index of the token that closes it.
+    close: Vec<u64>
+    decls: Vec<Decl>
+}
+
+priv fn Parser.text(p: Parser, i: u64) -> str { text(p.src, p.toks[i]) }
+
+priv fn Parser.value(p: Parser, i: u64) -> str { value(p.src, p.toks[i]) }
+
+priv fn Parser.is(p: Parser, i: u64, kind: Kind, want: str) -> bool {
+    i < p.toks.len() && p.toks[i].kind == kind && p.text(i) == want
+}
+
+priv fn Parser.is_op(p: Parser, i: u64, want: str) -> bool { p.is(i, .Op, want) }
+
+priv fn Parser.is_kind(p: Parser, i: u64, kind: Kind) -> bool { i < p.toks.len() && p.toks[i].kind == kind }
+
+/// The index after token `i`, or after its closer when `i` opens something.
+priv fn Parser.after(p: Parser, i: u64) -> u64 {
+    if p.close[i] != 0 { p.close[i] + 1 } else { i + 1 }
+}
+
+// ---- Matching openers with closers ----
+
+priv fn match_brackets(mut p: Parser) fails { SyntaxError } {
+    let open: Vec<u64> = []
+    for i in 0..p.toks.len() {
+        if p.toks[i].kind != Kind.Op { continue }
+        match p.text(i) {
+            "(" | "[" | "{" => open.push(i),
+            ")" | "]" | "}" => {
+                let line = p.toks[i].line
+                if open.is_empty() { fail SyntaxError { line, why: "unmatched `${p.text(i)}`" } }
+                let from = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                p.close[from] = i
+            },
+            _ => {},
+        }
+    }
+    if !open.is_empty() {
+        let from = open[open.len() - 1]
+        fail SyntaxError { line: p.toks[from].line, why: "unclosed `${p.text(from)}`" }
+    }
+}
+
+/// Whether the `if`, `unless`, `while` or `until` at `i` trails a statement.
+priv fn Parser.is_modifier(p: Parser, i: u64) -> bool {
+    if i == 0 || p.toks[i].nl { return false }
+    let prev = p.toks[i - 1]
+    match prev.kind {
+        .Label => false,
+        .Op => {
+            let t = p.text(i - 1)
+            t == ")" || t == "]" || t == "}"
+        },
+        .Keyword => match p.text(i - 1) {
+            "end" | "self" | "true" | "false" | "nil" | "return" | "break" | "next" | "redo" | "retry" => true,
+            "super" | "yield" | "__FILE__" | "__LINE__" => true,
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// Whether the statement containing token `i` goes on after it.
+priv fn Parser.continues(p: Parser, i: u64) -> bool {
+    match p.toks[i].kind {
+        .Label => true,
+        .Op => {
+            let t = p.text(i)
+            t != ")" && t != "]" && t != "}"
+        },
+        .Keyword => p.text(i) == "and" || p.text(i) == "or" || p.text(i) == "not",
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv struct Block {
+    at: u64
+    /// A `while`, `until` or `for` whose optional `do` has not been seen.
+    awaits_do: bool
+    /// How many brackets were open around it.
+    depth: u64
+}
+
+priv fn match_blocks(mut p: Parser) fails { SyntaxError } {
+    let open: Vec<Block> = []
+    let depth: u64 = 0
+    // Tokens before this index name methods for `alias` or `undef`, whatever they look like.
+    let names_until: u64 = 0
+    for i in 0..p.toks.len() {
+        if !open.is_empty() && p.toks[i].nl && !p.continues(i - 1) && open[open.len() - 1].depth == depth {
+            open[open.len() - 1].awaits_do = false
+        }
+        if i < names_until { continue }
+        if p.toks[i].kind == Kind.Op {
+            if p.close[i] != 0 { depth += 1 }
+            let t = p.text(i)
+            if t == ")" || t == "]" || t == "}" { depth -= 1 }
+            continue
+        }
+        if p.toks[i].kind == Kind.Def {
+            let j = i + 1
+            if p.is_op(j, "(") { j = p.close[j] + 1 }
+            let endless = p.is_op(j, "=") && !p.toks[j].nl
+            if !endless { open.push(Block { at: i, awaits_do: false, depth }) }
+            continue
+        }
+        if p.toks[i].kind != Kind.Keyword { continue }
+        match p.text(i) {
+            "alias" | "undef" => names_until = p.stmt_end(i, p.toks.len()),
+            "class" | "module" | "begin" | "case" => open.push(Block { at: i, awaits_do: false, depth }),
+            "for" => open.push(Block { at: i, awaits_do: true, depth }),
+            "while" | "until" => if !p.is_modifier(i) { open.push(Block { at: i, awaits_do: true, depth }) },
+            "if" | "unless" => if !p.is_modifier(i) { open.push(Block { at: i, awaits_do: false, depth }) },
+            "do" => {
+                if !open.is_empty() && open[open.len() - 1].awaits_do {
+                    open[open.len() - 1].awaits_do = false
+                } else {
+                    open.push(Block { at: i, awaits_do: false, depth })
+                }
+            },
+            "end" => {
+                if open.is_empty() { fail SyntaxError { line: p.toks[i].line, why: "unmatched `end`" } }
+                p.close[open[open.len() - 1].at] = i
+                open.truncate(open.len() - 1)
+            },
+            _ => {},
+        }
+    }
+    if !open.is_empty() {
+        let from = open[open.len() - 1].at
+        fail SyntaxError { line: p.toks[from].line, why: "`${p.text(from)}` has no matching `end`" }
+    }
+}
+
+// ---- Values and arguments ----
+
+/// Tokens `from..to` as written, with each run of whitespace collapsed.
+priv fn Parser.source(p: Parser, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let raw = p.src[p.toks[from].start..p.toks[to - 1].end].clone()
+    if !raw.contains("\n") && !raw.contains("\t") { return raw }
+    std.text.join([w.trim() for w in raw.replace("\t", "\n").split("\n") if !w.trim().is_empty()], " ")
+}
+
+/// The end of the constant path starting at `i`, or `i` when there is none.
+priv fn Parser.const_path_end(p: Parser, i: u64) -> u64 {
+    let j = if p.is_op(i, "::") { i + 1 } else { i }
+    if !p.is_kind(j, .Const) { return i }
+    j += 1
+    while p.is_op(j, "::") && p.is_kind(j + 1, .Const) { j += 2 }
+    j
+}
+
+/// If a lambda literal starts at `i`, the index after its body, else `i`.
+priv fn Parser.lambda_end(p: Parser, i: u64) -> u64 {
+    if !p.is_op(i, "->") { return i }
+    let j = i + 1
+    if p.is_op(j, "(") { j = p.close[j] + 1 }
+    while j < p.toks.len() && !p.is_op(j, "{") && !p.is(j, .Keyword, "do") { j += 1 }
+    if j < p.toks.len() { p.after(j) } else { j }
+}
+
+/// The index after the expression element at `i`: one token, a bracketed group or a lambda.
+priv fn Parser.step(p: Parser, i: u64) -> u64 {
+    let e = p.lambda_end(i)
+    if e > i { e } else { p.after(i) }
+}
+
+priv fn Parser.split_commas(p: Parser, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let parts: Vec<(u64, u64)> = []
+    let start = from
+    let i = from
+    while i < to {
+        if p.is_op(i, ",") {
+            if i > start { parts.push((start, i)) }
+            start = i + 1
+        }
+        i = p.step(i)
+    }
+    if to > start { parts.push((start, to)) }
+    parts
+}
+
+priv fn Parser.read_value(p: Parser, from: u64, to: u64) -> Value {
+    if from >= to { return .Other }
+    let t = p.toks[from]
+    if to - from == 1 {
+        match t.kind {
+            .Sym | .Str => return if t.flag { .Other } else { .Name(p.value(from)) },
+            .Words => {
+                if t.flag { return .Other }
+                let flat = p.value(from).replace("\n", " ").replace("\t", " ").replace("\r", " ")
+                return .Names([w.clone() for w in flat.split(" ") if !w.is_empty()])
+            },
+            .Keyword => match p.text(from) {
+                "true" => return .True,
+                "false" | "nil" => return .False,
+                _ => return .Other,
+            },
+            _ => {},
+        }
+    }
+    if p.is_op(from, "[") && p.close[from] + 1 == to {
+        let all: Vec<str> = []
+        for part in p.split_commas(from + 1, to - 1) {
+            if p.read_value(part.0, part.1) is .Name(name) { all.push(name.clone()) } else { return .Other }
+        }
+        return .Names(move all)
+    }
+    if p.lambda_end(from) == to { return .Lambda }
+    if t.kind == Kind.Ident && (p.text(from) == "lambda" || p.text(from) == "proc") { return .Lambda }
+    let e = p.const_path_end(from)
+    if e == from { return .Other }
+    let path = p.source(from, e)
+    if e == to { return .Const(move path) }
+    if p.is_op(e, ".") && p.is(e + 1, .Ident, "new") {
+        if path == "Proc" { return .Lambda }
+        let args = e + 2
+        if args == to || (p.is_op(args, "(") && p.close[args] + 1 == to) { return .Instance(move path) }
+    }
+    .Other
+}
+
+priv fn Parser.read_arg(p: Parser, from: u64, to: u64) -> Arg {
+    Arg { value: p.read_value(from, to), src: p.source(from, to) }
+}
+
+priv fn read_args(p: Parser, from: u64, to: u64, mut call: Call) {
+    for part in p.split_commas(from, to) {
+        let (a, b) = part
+        if p.is_kind(a, .Label) {
+            call.opts.push(Opt { key: p.value(a), arg: p.read_arg(a + 1, b) })
+        } else if (p.is_kind(a, .Sym) || p.is_kind(a, .Str)) && p.is_op(a + 1, "=>") {
+            call.opts.push(Opt { key: p.value(a), arg: p.read_arg(a + 2, b) })
+        } else if p.is_op(a, "&") {
+            call.block = true
+        } else if p.is_op(a, "*") {
+            if p.read_value(a + 1, b) is .Names(all) {
+                for name in all { call.args.push(Arg { value: .Name(name.clone()), src: ":$name" }) }
+            } else {
+                call.dynamic = p.source(a, b)
+            }
+        } else if p.is_op(a, "**") || p.is_op(a, "{") {
+            call.dynamic = p.source(a, b)
+        } else {
+            call.args.push(p.read_arg(a, b))
+        }
+    }
+}
+
+/// Reads the call whose name is token `at` and whose statement ends before `end`.
+priv fn Parser.read_call(p: Parser, at: u64, end: u64) -> Call {
+    let call = Call { name: p.text(at), args: [], opts: [], block: false, dynamic: "" }
+    let i = at + 1
+    if p.is_op(i, "(") && i < end && !p.toks[i].sp {
+        read_args(p, i + 1, p.close[i], mut call)
+        i = p.close[i] + 1
+    } else if i < end && !p.is_op(i, "{") {
+        let stop = i
+        while stop < end && !(p.is_kind(stop, .Keyword) && ends_args(p.text(stop))) { stop = p.step(stop) }
+        read_args(p, i, stop, mut call)
+        i = stop
+    }
+    if i < end && (p.is_op(i, "{") || p.is(i, .Keyword, "do")) {
+        call.block = true
+        i = p.after(i)
+    }
+    // `before_action :x if FLAG`, `before_action(:x).foo`.
+    if i < end { call.dynamic = p.source(i, end) }
+    call
+}
+
+priv fn ends_args(word: str) -> bool {
+    match word {
+        "do" | "if" | "unless" | "while" | "until" | "rescue" | "and" | "or" => true,
+        _ => false,
+    }
+}
+
+// ---- Statements ----
+
+/// The index after the statement that starts at `from`.
+priv fn Parser.stmt_end(p: Parser, from: u64, limit: u64) -> u64 {
+    let i = from
+    // `alias add <<` ends in a method name, not an operator.
+    if p.is(i, .Keyword, "alias") || p.is(i, .Keyword, "undef") {
+        i += 1
+        while i < limit && !p.toks[i].nl { i += 1 }
+        return i
+    }
+    while true {
+        i = p.step(i)
+        if i >= limit { return limit }
+        let leads = p.is_op(i, ".") || p.is_op(i, "&.")
+        if p.toks[i].nl && !leads && !p.continues(i - 1) { return i }
+    }
+    limit
+}
+
+priv const DEFINES_METHOD: str = "a method is defined conditionally or in a block"
+priv const DEFINES_ACTION: str = "`define_method` may define an action"
+
+/// Whether an option key such as `touch:` or `:touch =>` starts at `i`.
+priv fn Parser.is_association_key(p: Parser, i: u64) -> bool {
+    let key = p.is_kind(i, .Label) || ((p.is_kind(i, .Sym) || p.is_kind(i, .Str)) && p.is_op(i + 1, "=>"))
+    key && is_association_option(p.value(i))
+}
+
+/// Whether the `send` at `i` could reach a method that changes the chain.
+priv fn Parser.sends_registration(p: Parser, i: u64) -> bool {
+    let j = if p.is_op(i + 1, "(") { i + 2 } else { i + 1 }
+    if !(p.is_kind(j, .Sym) || p.is_kind(j, .Str)) || p.toks[j].flag { return true }
+    let target = p.value(j)
+    is_callback_dsl(target) || is_macro(target) || is_association(target) || is_mixin(target) || is_eval(target)
+}
+
+/// Whether the `extend` at `i` only makes a module's methods callable on itself, or makes it a concern.
+priv fn Parser.extends_self(p: Parser, i: u64) -> bool {
+    if p.text(i) != "extend" { return false }
+    let j = if p.is_op(i + 1, "(") { i + 2 } else { i + 1 }
+    if p.is(j, .Keyword, "self") { return !p.is_op(j + 1, ",") }
+    let e = p.const_path_end(j)
+    p.source(j, e).ends_with("ActiveSupport::Concern") && !p.is_op(e, ",")
+}
+
+/// Looks for callback registrations buried in `from..to`, outside method bodies.
+priv fn Parser.find_dynamic(p: Parser, from: u64, to: u64) -> Option<Node> {
+    let i = from
+    let macro_hit = ""
+    let defines = false
+    while i < to {
+        if p.is_kind(i, .Def) {
+            i = p.after(i)
+            continue
+        }
+        if p.is_kind(i, .Ident) {
+            let name = p.text(i)
+            let member = i > 0 && (p.is_op(i - 1, ".") || p.is_op(i - 1, "&."))
+            let own = !member || (i > 1 && (p.is(i - 2, .Keyword, "self") || p.is(i - 2, .Ident, "singleton_class")))
+            let registers = is_callback_dsl(name) || (own && is_mixin(name) && !p.extends_self(i)) || (own && is_eval(name))
+            if registers || (is_send(name) && own && p.sends_registration(i)) {
+                return .Some(dynamic("`$name` runs conditionally or in a block", .Chain))
+            }
+            if is_send(name) && !own {
+                let j = if p.is_op(i + 1, "(") { i + 2 } else { i + 1 }
+                if p.is_kind(j, .Sym) && is_callback_dsl(p.value(j)) {
+                    return .Some(dynamic("`$name` of `${p.value(j)}`", .Chain))
+                }
+            }
+            if is_macro(name) { macro_hit = name.clone() }
+            if own && name == "define_method" { defines = true }
+            if is_association(name) {
+                for k in i..to {
+                    if p.is_association_key(k) { macro_hit = name.clone() }
+                }
+            }
+        }
+        if p.is_association_key(i) && p.is(from, .Ident, "with_options") { macro_hit = "with_options" }
+        i += 1
+    }
+    if !macro_hit.is_empty() { return .Some(dynamic("`$macro_hit` runs conditionally or in a block", .Macros)) }
+    if defines { return .Some(dynamic(DEFINES_ACTION, .Actions)) }
+    .None
+}
+
+priv fn dynamic(why: str, affects: Affects) -> Node { .Dynamic { why: why.clone(), affects, hook: "" } }
+
+priv fn visibility_of(word: str) -> Option<Visibility> {
+    match word {
+        "public" => .Some(.Public),
+        "protected" => .Some(.Protected),
+        "private" => .Some(.Private),
+        _ => .None,
+    }
+}
+
+priv fn names_in(args: Vec<Arg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        match a.value {
+            .Name(text) => out.push(text.clone()),
+            .Names(all) => for name in all { out.push(name.clone()) },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Reads the body `from..to` of a declaration, or of the file when `nesting` is empty.
+priv fn read_body(mut p: Parser, from: u64, to: u64, nesting: Vec<str>) -> Vec<Stmt> {
+    let out: Vec<Stmt> = []
+    let vis = Visibility.Public
+    let i = from
+    while i < to {
+        let line = p.toks[i].line
+        if p.is(i, .Keyword, "class") && p.is_op(i + 1, "<<") {
+            read_singleton(mut p, i, nesting, mut out)
+            i = p.after(i)
+            continue
+        }
+        if p.is(i, .Keyword, "class") || p.is(i, .Keyword, "module") {
+            read_decl(mut p, i, nesting)
+            i = p.after(i)
+            continue
+        }
+        let end = p.stmt_end(i, to)
+        let at = if p.is(i, .Keyword, "self") && p.is_op(i + 1, ".") { i + 2 } else { i }
+        if p.is_kind(i, .Def) {
+            read_method(p, i, vis, mut out)
+            if !p.toks[i].flag { read_hook(p, i, "ClassMethods.", mut out) }
+        } else if p.is(i, .Keyword, "alias") && i + 2 < end {
+            out.push(Stmt { line, node: .Alias { name: p.method_name(i + 1), old: p.method_name(i + 2) } })
+        } else if !p.is_kind(at, .Ident) {
+            if !read_patch(mut p, i, nesting) {
+                if p.find_dynamic(i, end) is .Some(node) {
+                    out.push(Stmt { line, node: node.clone() })
+                } else if p.changes_actions(i, end, vis) {
+                    out.push(Stmt { line, node: dynamic(DEFINES_METHOD, .Actions) })
+                }
+            }
+        } else if visibility_of(p.text(at)) is .Some(v) {
+            if at + 1 >= end || (p.is_op(at + 1, "(") && p.close[at + 1] == at + 2 && at + 3 >= end) {
+                vis = v
+            } else if p.is_kind(at + 1, .Def) {
+                read_method(p, at + 1, v, mut out)
+            } else {
+                let call = p.read_call(at, end)
+                let names = names_in(call.args)
+                // `private *delegate(...)` hides methods that this tool does not list anyway.
+                let first = if p.is_op(at + 1, "(") { at + 2 } else { at + 1 }
+                let maker = if p.is_op(first, "*") && p.is_kind(first + 1, .Ident) { p.text(first + 1) } else { "" }
+                let made_here = v != Visibility.Public && (maker == "delegate" || maker.starts_with("attr_"))
+                let unread = !call.dynamic.is_empty() || (v == Visibility.Public && names.is_empty())
+                if unread && !made_here {
+                    out.push(Stmt { line, node: dynamic("`${p.source(at, end)}`", .Actions) })
+                } else if !names.is_empty() { out.push(Stmt { line, node: .SetVisibility { names: move names, vis: v } }) }
+            }
+        } else if hook_body(p, at, end) is .Some(range) {
+            let prepended = p.text(at) == "prepended"
+            let body = read_body(mut p, range.0, range.1, nesting)
+            out.push(Stmt { line, node: .Hook { prepended, body: move body } })
+        } else {
+            read_call_stmt(p, at, end, line, vis, mut out)
+        }
+        read_helper_calls(p, i, end, mut out)
+        i = end
+    }
+    out
+}
+
+/// Finds calls such as `Guard.install(self)` in the statement `from..to`, outside method bodies.
+priv fn read_helper_calls(p: Parser, from: u64, to: u64, mut out: Vec<Stmt>) {
+    // The block of `before_save do` or `validate do` runs on an instance, so `self` is not the class.
+    let on_instance = p.is_kind(from, .Ident) && p.text(from) != "tap" && p.text(from) != "with_options"
+    let i = from
+    while i < to {
+        let block = p.is(i, .Keyword, "do") || p.is_op(i, "{")
+        let literal = block && i > 0 && (p.is(i - 1, .Ident, "lambda") || p.is(i - 1, .Ident, "proc") || p.is(i - 1, .Ident, "new"))
+        if p.is_kind(i, .Def) || p.lambda_end(i) > i || literal || (block && on_instance) {
+            i = p.step(i)
+            continue
+        }
+        let e = p.const_path_end(i)
+        if e == i {
+            i += 1
+            continue
+        }
+        if (p.is_op(e, ".") || p.is_op(e, "::")) && p.is_kind(e + 1, .Ident) {
+            let end = if p.is_op(e + 2, "(") { p.close[e + 2] } else { to }
+            let hands_over = false
+            for k in e + 2..end {
+                if p.is(k, .Keyword, "self") && !p.is_op(k + 1, ".") { hands_over = true }
+            }
+            if hands_over {
+                out.push(Stmt { line: p.toks[i].line, node: .HelperCall { path: p.source(i, e), name: p.text(e + 1) } })
+            }
+        }
+        i = e
+    }
+}
+
+/// Whether token `i` changes visibility for an action: `public` always could, and the others only
+/// where methods are public.
+priv fn Parser.sets_visibility(p: Parser, i: u64, vis: Visibility) -> bool {
+    if !p.is_kind(i, .Ident) || (i > 0 && (p.is_op(i - 1, ".") || p.is_op(i - 1, "&."))) { return false }
+    visibility_of(p.text(i)) is .Some(v) && (v == Visibility.Public || vis == Visibility.Public)
+}
+
+/// A method named by a bare word or a symbol, as `alias` allows.
+priv fn Parser.method_name(p: Parser, i: u64) -> str {
+    if p.is_kind(i, .Sym) { p.value(i) } else { p.text(i) }
+}
+
+/// Whether running `from..to` could change which methods of the enclosing class are public, when
+/// new methods get visibility `vis`.
+priv fn Parser.changes_actions(p: Parser, from: u64, to: u64, vis: Visibility) -> bool {
+    let i = from
+    while i < to {
+        if p.is_kind(i, .Def) {
+            if !p.toks[i].flag && vis == Visibility.Public { return true }
+            i = p.after(i)
+        } else if p.sets_visibility(i, vis) {
+            return true
+        } else if p.is_kind(i, .Ident) && defines_elsewhere(p.text(i)) {
+            // Skips the call and its block.
+            i += 1
+            while i < to && !p.toks[i].nl && !p.is_op(i, "{") && !p.is(i, .Keyword, "do") { i = p.step(i) }
+            if i < to && !p.toks[i].nl { i = p.after(i) }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Calls whose block defines methods on something other than the enclosing class: `Struct.new`,
+/// `Data.define`, a controller's `helper do`, and `class_methods do`.
+priv fn defines_elsewhere(name: str) -> bool {
+    name == "new" || name == "define" || name == "helper" || name == "class_methods"
+}
+
+/// The contents of an `included do ... end` block starting at `at`.
+priv fn hook_body(p: Parser, at: u64, end: u64) -> Option<(u64, u64)> {
+    let name = p.text(at)
+    if name != "included" && name != "prepended" { return .None }
+    // Anything after the block, such as `if FLAG`, makes the hook conditional.
+    if at + 1 >= end || p.close[at + 1] + 1 != end || p.is_op(at + 1, "(") { return .None }
+    let from = at + 2
+    let close = p.close[at + 1]
+    if p.is_op(from, "||") {
+        from += 1
+    } else if p.is_op(from, "|") {
+        from += 1
+        while from < close && !p.is_op(from, "|") { from += 1 }
+        if from == close { return .None }
+        from += 1
+    }
+    .Some((from, close))
+}
+
+priv fn read_method(p: Parser, at: u64, vis: Visibility, mut out: Vec<Stmt>) {
+    if p.toks[at].flag {
+        read_hook(p, at, "", mut out)
+    } else {
+        out.push(Stmt { line: p.toks[at].line, node: .Method { name: p.value(at), vis } })
+    }
+}
+
+/// Reads `class << self`, where methods belong to the class itself and `include` extends it.
+priv fn read_singleton(mut p: Parser, at: u64, nesting: Vec<str>, mut out: Vec<Stmt>) {
+    for k in at..p.close[at] {
+        if p.is_kind(k, .Def) { read_hook(p, k, "", mut out) }
+    }
+    for s in read_body(mut p, at + 3, p.close[at], nesting) {
+        match s.node {
+            .Call(call) => if is_mixin(call.name) && call.name != "extend" {
+                let extends = call.clone()
+                extends.name = "extend"
+                out.push(Stmt { line: s.line, node: .Call(move extends) })
+            },
+            .Dynamic { affects, hook, .. } => if (!hook.is_empty() || affects != Affects.Actions) && !hook.starts_with("ClassMethods.") {
+                out.push(s.clone())
+            },
+            .HookCalls { hook, .. } => if !hook.starts_with("ClassMethods.") { out.push(s.clone()) },
+            _ => {},
+        }
+    }
+}
+
+/// Records `def self.included(base)` and its relatives when they change the class they receive.
+/// `prefix` is `ClassMethods.` for an instance method, which Ruby calls only on a class or module
+/// extended with the module.
+priv fn read_hook(p: Parser, at: u64, prefix: str, mut out: Vec<Stmt>) {
+    let name = p.value(at)
+    let (from, to) = p.method_body(at)
+    read_hook_body(p, name, prefix, from, to, p.toks[at].line, mut out)
+}
+
+priv fn read_hook_body(p: Parser, name: str, prefix: str, from: u64, to: u64, line: u64, mut out: Vec<Stmt>) {
+    match name {
+        "included" | "prepended" | "extended" | "inherited" => {},
+        _ => return,
+    }
+    let hook = "$prefix$name"
+    let node = if p.changes_a_class(from, to) is .Some(affects) {
+        Node.Dynamic { why: "`self.$name` changes the class", affects, hook: move hook }
+    } else {
+        Node.HookCalls { hook: move hook, calls: [p.text(i) for i in from..to if p.is_kind(i, .Ident)] }
+    }
+    out.push(Stmt { line, node: move node })
+}
+
+/// Whether the call at `i` has no receiver, or a bare name or `x.singleton_class` that could be a class.
+priv fn Parser.is_plain_receiver(p: Parser, i: u64) -> bool {
+    if i < 2 || !(p.is_op(i - 1, ".") || p.is_op(i - 1, "&.")) || p.is(i - 2, .Ident, "singleton_class") { return true }
+    let named = p.is_kind(i - 2, .Ident) || p.is_kind(i - 2, .Keyword) || p.is_kind(i - 2, .Const)
+    named && !(i > 2 && (p.is_op(i - 3, ".") || p.is_op(i - 3, "&.")))
+}
+
+/// Whether the call at `i` is given a string, as `String#prepend` is.
+priv fn Parser.takes_text(p: Parser, i: u64) -> bool {
+    p.is_kind(if p.is_op(i + 1, "(") { i + 2 } else { i + 1 }, .Str)
+}
+
+/// What the method body `from..to` changes in a class, whether that is `self` or an argument.
+priv fn Parser.changes_a_class(p: Parser, from: u64, to: u64) -> Option<Affects> {
+    for i in from..to {
+        // `base.include Other`, `base.class_eval do`, `base.send ...`.
+        if p.is_kind(i, .Ident) {
+            let word = p.text(i)
+            let mixes = (word == "include" || word == "prepend") && p.is_plain_receiver(i) && !p.takes_text(i)
+            if mixes || is_eval(word) || (is_send(word) && p.is_plain_receiver(i) && p.sends_registration(i)) {
+                return .Some(.Chain)
+            }
+        }
+    }
+    if p.find_dynamic(from, to) is .Some(.Dynamic { affects, .. }) { return .Some(affects) }
+    .None
+}
+
+/// The tokens of the method at `at` after its name, including those of an endless method.
+priv fn Parser.method_body(p: Parser, at: u64) -> (u64, u64) {
+    let end = if p.close[at] != 0 { p.close[at] } else { p.stmt_end(at, p.toks.len()) }
+    (at + 1, end)
+}
+
+priv fn read_call_stmt(p: Parser, at: u64, end: u64, line: u64, vis: Visibility, mut out: Vec<Stmt>) {
+    let name = p.text(at)
+    if name == "define_method" || name == "define_singleton_method" {
+        let j = if p.is_op(at + 1, "(") { at + 2 } else { at + 1 }
+        if j < end && (p.is_kind(j, .Sym) || p.is_kind(j, .Str)) { read_hook_body(p, p.value(j), "", j + 1, end, line, mut out) }
+        if name == "define_singleton_method" { return }
+        // A private method is never an action.
+        if vis == Visibility.Public { out.push(Stmt { line, node: dynamic(DEFINES_ACTION, .Actions) }) }
+        return
+    }
+    if name == "singleton_class" && p.is_op(at + 1, ".") && at + 2 < end {
+        let word = p.text(at + 2)
+        if word == "include" || word == "prepend" {
+            let call = p.read_call(at + 2, end)
+            call.name = "extend"
+            out.push(Stmt { line, node: .Call(move call) })
+            return
+        }
+    }
+    if name == "alias_method" {
+        let call = p.read_call(at, end)
+        let names = names_in(call.args)
+        out.push(Stmt { line, node: if names.len() == 2 && call.dynamic.is_empty() {
+            Node.Alias { name: names[0].clone(), old: names[1].clone() }
+        } else {
+            dynamic("`alias_method` may define an action", .Actions)
+        } })
+        return
+    }
+    if at + 1 < end && p.is_kind(at + 1, .Def) {
+        // `memoize def total`
+        read_method(p, at + 1, vis, mut out)
+        return
+    }
+    if is_eval(name) || is_send(name) {
+        if is_eval(name) || p.sends_registration(at) {
+            let shown = if is_eval(name) { name.clone() } else { p.source(at, end) }
+            out.push(Stmt { line, node: dynamic("`$shown`", .Chain) })
+        }
+        return
+    }
+    if !is_callback_dsl(name) && !is_macro(name) && !is_association(name) && !is_mixin(name) {
+        if name == "class_methods" {
+            // `Ast.helpers` lists these methods. Only `inherited` runs by itself.
+            for k in at..end {
+                if p.is_kind(k, .Def) { read_hook(p, k, "ClassMethods.", mut out) }
+            }
+            return
+        }
+        if p.find_dynamic(at, end) is .Some(node) {
+            out.push(Stmt { line, node: node.clone() })
+            return
+        }
+        if p.changes_actions(at, end, vis) {
+            out.push(Stmt { line, node: dynamic(DEFINES_METHOD, .Actions) })
+            return
+        }
+    }
+    out.push(Stmt { line, node: .Call(p.read_call(at, end)) })
+}
+
+priv fn read_decl(mut p: Parser, at: u64, nesting: Vec<str>) {
+    let is_module = p.text(at) == "module"
+    let end = p.close[at]
+    let body = p.const_path_end(at + 1)
+    let path = p.source(at + 1, body)
+    let name = if path.starts_with("::") {
+        path[2..].clone()
+    } else if nesting.is_empty() {
+        path.clone()
+    } else {
+        "${nesting[nesting.len() - 1]}::$path"
+    }
+    let superclass = Superclass.None
+    if !is_module && p.is_op(body, "<") {
+        let from = body + 1
+        body = p.stmt_end(from, end)
+        superclass = if p.const_path_end(from) == body {
+            Superclass.Const(p.source(from, body))
+        } else {
+            Superclass.Dynamic(p.source(from, body))
+        }
+    }
+    let inner = nesting.clone()
+    inner.push(name.clone())
+    let before = p.decls.len()
+    let stmts = read_body(mut p, body, end, inner)
+    let namespace_only = stmts.is_empty() && p.decls.len() > before && superclass is .None
+    let line = p.toks[at].line
+    p.decls.push(Decl {
+        name: move name, is_module, superclass: move superclass, nesting: nesting.clone(), line, body: move stmts, namespace_only,
+        patch: false,
+    })
+}
+
+/// Records `Invoice.class_eval do ... end` or `Invoice.before_save :x`, which changes `Invoice`
+/// rather than the class it is written in. Returns whether statement `at` is one.
+priv fn read_patch(mut p: Parser, at: u64, nesting: Vec<str>) -> bool {
+    let e = p.const_path_end(at)
+    let from = at
+    if e == at && p.is(at, .Keyword, "self") && p.is_op(at + 1, "::") {
+        // `self::Translation` is looked up from here, like `Translation`.
+        from = at + 2
+        e = p.const_path_end(from)
+    }
+    if e == from || !p.is_op(e, ".") || !p.is_kind(e + 1, .Ident) { return false }
+    let name = p.text(e + 1)
+    if is_send(name) && !p.sends_registration(e + 1) { return false }
+    let changes = is_callback_dsl(name) || is_macro(name) || is_association(name) || is_eval(name) || is_mixin(name)
+    if !changes && !is_send(name) { return false }
+    let line = p.toks[at].line
+    let path = p.source(from, e)
+    let node = dynamic("`$path.$name` patches the class from outside", .Chain)
+    p.decls.push(Decl {
+        name: move path, is_module: false, superclass: .None, nesting: nesting.clone(), line,
+        body: [Stmt { line, node: move node }], namespace_only: false, patch: true,
+    })
+    true
+}
+
+/// Lists the methods a class body could call: singleton methods, and the methods of modules,
+/// which reach a class through `extend` or `class_methods`. Also lists the modules extended.
+priv fn find_helpers(p: Parser) -> (Vec<Helper>, Vec<str>) {
+    let out: Vec<Helper> = []
+    let extended: Vec<str> = []
+    // Open `class`, `module` and `class_methods do` tokens.
+    let enclosing: Vec<u64> = []
+    for i in 0..p.toks.len() {
+        while !enclosing.is_empty() && p.close[enclosing[enclosing.len() - 1]] <= i { enclosing.truncate(enclosing.len() - 1) }
+        if p.close[i] != 0 {
+            let declares = p.is(i, .Keyword, "class") || p.is(i, .Keyword, "module")
+            if declares || (i > 0 && p.is(i - 1, .Ident, "class_methods")) { enclosing.push(i) }
+        }
+        let singleton = !enclosing.is_empty() && p.is_op(enclosing[enclosing.len() - 1] + 1, "<<")
+        if p.is_kind(i, .Ident) {
+            let word = p.text(i)
+            let widens = singleton || (i > 1 && p.is(i - 2, .Ident, "singleton_class"))
+            if word == "extend" || (is_mixin(word) && widens) || word == "module_function" {
+                for k in i..p.stmt_end(i, p.toks.len()) {
+                    if p.is_kind(k, .Const) { extended.push(p.text(k)) }
+                }
+                if word == "module_function" || p.is(i + 1, .Keyword, "self") || (p.is_op(i + 1, "(") && p.is(i + 2, .Keyword, "self")) { extended.push(last_name(owner_name(p, enclosing))) }
+            }
+        }
+        if !p.is_kind(i, .Def) { continue }
+        let owner = owner_name(p, enclosing)
+        let reach = Reach.Singleton
+        if !p.toks[i].flag && !singleton {
+            if enclosing.is_empty() { continue }
+            let outer = enclosing[enclosing.len() - 1]
+            if p.is(outer, .Keyword, "class") { continue }
+            reach = if !p.is(outer, .Keyword, "module") || last_name(owner) == "ClassMethods" { .ClassMethods } else { .Module }
+        }
+        let (from, to) = p.method_body(i)
+        let affects = p.changes_a_class(from, to)
+        let calls: Vec<str> = []
+        for k in from..to {
+            let member = (p.is_op(k - 1, ".") || p.is_op(k - 1, "&.")) && !p.is(k - 2, .Keyword, "self")
+            if p.is_kind(k, .Ident) && !member { calls.push(p.text(k)) }
+            let e = p.const_path_end(k)
+            if e > k && (p.is_op(e, ".") || p.is_op(e, "::")) && p.is_kind(e + 1, .Ident) {
+                calls.push("${last_name(p.source(k, e))}.${p.text(e + 1)}")
+            }
+        }
+        out.push(Helper { name: p.value(i), owner: move owner, reach, affects, calls: move calls })
+    }
+    (move out, move extended)
+}
+
+/// The full name of the innermost constant that the tokens in `enclosing` open.
+priv fn owner_name(p: Parser, enclosing: Vec<u64>) -> str {
+    let out = ""
+    for at in enclosing {
+        let path = p.source(at + 1, p.const_path_end(at + 1))
+        if !p.is_kind(at, .Keyword) || path.is_empty() { continue }
+        if path.starts_with("::") {
+            out = path[2..].clone()
+        } else {
+            out = if out.is_empty() { path.clone() } else { "$out::$path" }
+        }
+    }
+    out
+}
+
+pub fn last_name(path: str) -> str {
+    let parts = path.split("::")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn parse(src: str) -> Ast fails { SyntaxError } {
+    let toks = lex(src)?
+    let close = Vec.filled<u64>(toks.len(), 0)
+    let p = Parser { src: src.clone(), toks: move toks, close: move close, decls: [] }
+    match_brackets(mut p)?
+    match_blocks(mut p)?
+    let n = p.toks.len()
+    let _ = read_body(mut p, 0, n, [])
+    let (helpers, extended) = find_helpers(p)
+    let Parser { decls, .. } = move p
+    Ast { decls: move decls, helpers: move helpers, extended: move extended }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "callbacks"
+    version: "0.1.0"
+    entry: "callbacks.main"
+    src: "src"
+    deps: [Dep { name: "regex", source: .Blood }]
+}
