@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Installs Blood (https://github.com/anomalyco/blood) and the Clang it links with.
+set -euo pipefail
+
+# To upgrade, change the version and take the linux-x86_64 hash from that
+# release's SHA256SUMS.txt.
+blood_version=0.0.27
+blood_sha256=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+# Commit in anomalyco/blood that install.sh comes from.
+installer_commit=c085ab2f3979d8732c58fe245cd64cc01b7886e6
+
+if ! command -v clang >/dev/null || ! command -v wasm-ld >/dev/null; then
+  echo "Installing Clang and lld"
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld
+fi
+
+if [ "$(cat "$HOME/.blood/default/.archive-sha256" 2>/dev/null)" != "$blood_sha256" ]; then
+  echo "Installing Blood $blood_version"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  archive="blood-$blood_version-linux-x86_64.tar.gz"
+  curl -fsSL --compressed -o "$tmp/install.sh" \
+    "https://raw.githubusercontent.com/anomalyco/blood/$installer_commit/tools/install/install.sh"
+  curl -fsSL --retry 3 -o "$tmp/$archive" \
+    "https://github.com/anomalyco/blood/releases/download/v$blood_version/$archive"
+  echo "$blood_sha256  $archive" > "$tmp/SHA256SUMS.txt"
+  sh "$tmp/install.sh" --version "$blood_version" \
+    --archive "$tmp/$archive" --checksums "$tmp/SHA256SUMS.txt"
+fi
+
+# Amp resets PATH in new shells but keeps ~/.local/bin on it.
+mkdir -p "$HOME/.local/bin"
+ln -sfn ../../.blood/bin/blood "$HOME/.local/bin/blood"
